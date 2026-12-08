@@ -54,8 +54,25 @@ class TranscriptionJobRequestError extends Error {
   }
 }
 
+async function fetchWithTransientRetry(input: RequestInfo | URL, init?: RequestInit, maxRetries = 2): Promise<Response> {
+  let attempt = 0
+  while (true) {
+    try {
+      return await fetch(input, init)
+    } catch (err) {
+      attempt++
+      const isNetworkErr = err instanceof TypeError && /failed to fetch|networkerror|network request failed|load failed/i.test(err.message)
+      if (attempt <= maxRetries && isNetworkErr) {
+        await new Promise((r) => setTimeout(r, attempt * 600))
+        continue
+      }
+      throw err
+    }
+  }
+}
+
 async function requestTranscriptionJob(payload: object): Promise<string> {
-  const response = await fetch('/api/transcribe/jobs', {
+  const response = await fetchWithTransientRetry('/api/transcribe/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
@@ -100,7 +117,7 @@ async function waitForTranscriptionJob(
   const deadline = Date.now() + 12 * 60 * 1000
   let resumed = false
   while (Date.now() < deadline) {
-    const response = await fetch(`/api/transcribe/jobs?id=${encodeURIComponent(id)}`, { cache: 'no-store', signal })
+    const response = await fetchWithTransientRetry(`/api/transcribe/jobs?id=${encodeURIComponent(id)}`, { cache: 'no-store', signal })
     if (response.status === 404) {
       throw new TranscriptionAttemptError(await readError(response, 'The job is unavailable.'), { kind: 'upload' })
     }
@@ -226,7 +243,7 @@ async function uploadToResumableUrl(
 }
 
 async function uploadViaServerProxy(uploadToken: string, file: File) {
-  const response = await fetch('/api/upload-proxy', {
+  const response = await fetchWithTransientRetry('/api/upload-proxy', {
     method: 'POST',
     headers: { 'x-upload-token': uploadToken },
     body: file
@@ -250,7 +267,7 @@ export async function uploadMediaForProcessing(
     throw new Error('Choose a file within the supported upload size.')
   }
   const requestSession = async () => {
-    const response = await fetch('/api/upload-session', {
+    const response = await fetchWithTransientRetry('/api/upload-session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -429,7 +446,7 @@ async function transcribeFromUpload(
   const { uploadToken, duration } = upload
   const stream = async () => {
     onEvent?.({ type: 'status', phase: 'processing' })
-    const response = await fetch('/api/transcribe', {
+    const response = await fetchWithTransientRetry('/api/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-stream': '1' },
       body: JSON.stringify({ uploadToken, duration, options })

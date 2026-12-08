@@ -11,6 +11,11 @@ export function invalidateOperationsSettingsCache() {
   cachedSettings = null
 }
 
+function isTransientDbError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error || '')
+  return /P1001|P1002|P1008|P1017|Can't reach database server|ECONNRESET|ETIMEDOUT|Connection terminated/i.test(msg)
+}
+
 // Each setting is an audited, durable event in the existing administration log.
 // This also works on deployments that have not added the background-job tables.
 export async function getOperationsSettings() {
@@ -19,9 +24,35 @@ export async function getOperationsSettings() {
     return cachedSettings.data
   }
 
-  const [model, safeMode] = await Promise.all(['transcription.model', 'transcription.safe_mode'].map(targetId =>
-    prisma.adminAuditLog.findFirst({ where: { action: 'SYSTEM_SETTING', targetId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] })
-  ))
+  let model: Awaited<ReturnType<typeof prisma.adminAuditLog.findFirst>> = null
+  let safeMode: Awaited<ReturnType<typeof prisma.adminAuditLog.findFirst>> = null
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      ;[model, safeMode] = await Promise.all(['transcription.model', 'transcription.safe_mode'].map(targetId =>
+        prisma.adminAuditLog.findFirst({ where: { action: 'SYSTEM_SETTING', targetId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] })
+      ))
+      break
+    } catch (error) {
+      if (attempt < 2 && isTransientDbError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 600))
+        continue
+      }
+      if (isTransientDbError(error)) {
+        console.warn('[Operations] Database temporarily unreachable; using fallback settings:', error instanceof Error ? error.message : error)
+        if (cachedSettings) {
+          return cachedSettings.data
+        }
+        return {
+          model: 'auto' as OperationModel,
+          safeMode: false,
+          configuredModels: getConfiguredModels(),
+          updatedAt: null
+        }
+      }
+      throw error
+    }
+  }
   const parse = (value?: string | null) => {
     try { return value ? JSON.parse(value).value : undefined } catch { return undefined }
   }
