@@ -10,6 +10,7 @@ import { getOperationsSettings } from './operations'
 import { transcribeAudioBufferWithGemini } from './gemini'
 import { extractYouTubeMedia, extractYouTubeTranscript } from './youtube'
 import { getConfiguredKeys } from './geminiConfig'
+import { normalizeKhmerSpacing } from './transcript'
 
 
 type TelegramAlertParams = {
@@ -1495,7 +1496,7 @@ export async function sendTelegramChatAction(
  */
 export function formatCleanParagraphs(rawText: string): string {
   if (!rawText || typeof rawText !== 'string') return ''
-  const trimmed = rawText.trim()
+  const trimmed = normalizeKhmerSpacing(rawText.trim())
 
   // If already formatted into distinct paragraphs (2+ newlines), preserve and normalize
   if (trimmed.includes('\n\n')) {

@@ -52,6 +52,33 @@ function countWords(text: string) {
   return text.trim().split(/\s+/).filter(Boolean).length
 }
 
+/**
+ * Normalizes over-spaced Khmer script output (where AI inserts spaces between every Khmer word).
+ * Preserves natural phrase/clause breaks when text is already normally spaced,
+ * preserves spaces around Latin letters, numbers, and after Khmer/English sentence punctuation.
+ */
+export function normalizeKhmerSpacing(text: string): string {
+  if (!text || typeof text !== 'string') return text
+  if (!/[\u1780-\u17FF]/.test(text)) return text
+
+  return text
+    .split('\n')
+    .map((line) => {
+      // Remove spaces before Khmer & sentence punctuation (e.g. "ទេ ?" -> "ទេ?", "ឡើយ ។" -> "ឡើយ។")
+      let out = line.replace(/[ \t]+([។៕៖ៗ?!,])/g, '$1')
+      // Ensure a single space after Khmer sentence-ending punctuation if followed by another word/character
+      out = out.replace(/([។៕])(?=[^\s\n។៕៖ៗ?!,.)\]”’"'])/g, '$1 ')
+      // Detect word-by-word Khmer spacing (high frequency of spaces between Khmer letters)
+      const khmerChars = (out.match(/[\u1780-\u17D3\u17DD]/g) || []).length
+      const khmerSpaces = (out.match(/[\u1780-\u17D3\u17DD][ \t]+(?=[\u1780-\u17D3\u17DD])/g) || []).length
+      if (khmerSpaces >= 3 && khmerChars / khmerSpaces < 11) {
+        out = out.replace(/([\u1780-\u17D3\u17DD])[ \t]+(?=[\u1780-\u17D3\u17DD])/g, '$1')
+      }
+      return out
+    })
+    .join('\n')
+}
+
 function stripJsonFence(value: string) {
   return value
     .trim()

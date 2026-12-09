@@ -14,6 +14,7 @@ import {
   extractTimestampedSegments,
   getPlainTranscriptText,
   mergeContinuationSegments,
+  normalizeKhmerSpacing,
   normalizeTranscriptSegments,
   parseStructuredTranscriptText,
   parseTimestampToSeconds,
@@ -165,15 +166,19 @@ function parseGeminiTranscriptResponse(responseText: string) {
   const structured = parseStructuredTranscriptText(responseText)
 
   if (structured) {
-    const text = structured.text || getPlainTranscriptText('', structured.segments)
+    const segments = structured.segments.map((s) => ({ ...s, text: normalizeKhmerSpacing(s.text) }))
+    const text = normalizeKhmerSpacing(structured.text || getPlainTranscriptText('', segments))
     const language = structured.language || 'auto'
-    return { text, language, segments: structured.segments }
+    return { text, language, segments }
   }
 
-  const segments = extractTimestampedSegments(responseText)
+  const segments = extractTimestampedSegments(responseText).map((s) => ({
+    ...s,
+    text: normalizeKhmerSpacing(s.text)
+  }))
 
   return {
-    text: getPlainTranscriptText(responseText, segments),
+    text: normalizeKhmerSpacing(getPlainTranscriptText(responseText, segments)),
     language: 'auto',
     segments
   }
@@ -393,7 +398,7 @@ const BASE_TRANSCRIPTION_PROMPT = [
   'Listen carefully to the entire media from the very beginning (0:00) to the absolute end.',
   '1. CRITICAL OPENING (0:00 - 0:05) FIRST SENTENCE ACCURACY: You MUST begin transcribing from the absolute first fraction of a second (0:00.0). Social media and viral videos (TikTok, Snaptik, Reels, Shorts) frequently begin immediately with an opening spoken hook or fast introductory narration right from 0:00, often accompanied by loud intro music, sound effects, or beats. You MUST NOT skip, drop, or delay transcribing the opening words or first sentence. Transcribe all spoken words right from 0:00 verbatim as your first segment.',
   '2. AUTOMATIC LANGUAGE DETECTION: Automatically detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".',
-  '3. VERBATIM SPEECH ACCURACY: Transcribe every spoken word accurately in the native script. For Khmer speech, output clean Khmer script (អក្សរខ្មែរ) with proper spacing and spelling. For English speech, output English.',
+  '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
   '4. HIGH-SENSITIVITY ACOUSTIC EXTRACTION: Listen with maximum sensitivity to all audio channels. Even if the voice is quiet, muffled, whispered, speaking fast, singing, chanting, talking over an intro, or partially masked by background music, sound effects, beats, or ambient noise, you MUST detect and transcribe all spoken words verbatim.',
   '5. COMPLETE RECORDING CONTINUITY & VIRAL VIDEO HOOKS: Transcribe the entire duration verbatim from start to finish without stopping. Viral social media videos frequently begin with a 1-sentence opening hook, followed by a dramatic sound effect, laugh track, musical break, or scene transition, after which the narration continues. You MUST NOT STOP after the opening hook sentence. Keep listening past all pauses, music stingers, and sound effects all the way to the absolute end of the media.',
   '6. COMPILATIONS, COUNTDOWNS & MULTI-SCENE CONTINUITY: For countdowns and list videos (e.g. "Number 10" or "Number 9" down to "Number 1"), you MUST transcribe every single entry all the way through the final #1 reveal and outro conclusion. Never stop early at an intermediate number like #2 or #3. There are often 5-15 second transition pauses, action clips, or music between list numbers; continue listening past any pauses and transcribe all speech to the absolute end of the media.',
@@ -416,7 +421,7 @@ function buildTranscriptionPrompt(options?: TranscribeOptions): string {
 
   let langInstruction = '2. AUTOMATIC LANGUAGE DETECTION: Automatically detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".'
   if (langPref === 'khmer') {
-    langInstruction = '2. LANGUAGE REQUIREMENT: The spoken audio is in Khmer (ភាសាខ្មែរ). Transcribe strictly in clean Khmer script (អក្សរខ្មែរ) with proper spacing and spelling. Set language to "Khmer".'
+    langInstruction = '2. LANGUAGE REQUIREMENT: The spoken audio is in Khmer (ភាសាខ្មែរ). Transcribe strictly in natural Khmer script (អក្សរខ្មែរ) without spaces between every individual word—join words continuously within phrases and use spaces only at clause breaks or after ។. Set language to "Khmer".'
   } else if (langPref === 'english') {
     langInstruction = '2. LANGUAGE REQUIREMENT: The spoken audio is in English. Transcribe strictly in English with proper punctuation, grammar, and capitalization. Set language to "English".'
   } else if (langPref === 'bilingual') {
@@ -428,7 +433,7 @@ function buildTranscriptionPrompt(options?: TranscribeOptions): string {
     'Listen carefully to the entire media from the very beginning (0:00) to the absolute end.',
     '1. CRITICAL OPENING (0:00 - 0:05) FIRST SENTENCE ACCURACY: You MUST begin transcribing from the absolute first fraction of a second (0:00.0). Social media and viral videos (TikTok, Snaptik, Reels, Shorts) frequently begin immediately with an opening spoken hook or fast introductory narration right from 0:00, often accompanied by loud intro music, sound effects, or beats. You MUST NOT skip, drop, or delay transcribing the opening words or first sentence. Transcribe all spoken words right from 0:00 verbatim as your first segment.',
     langInstruction,
-    '3. VERBATIM SPEECH ACCURACY: Transcribe every spoken word accurately in the native script. For Khmer speech, output clean Khmer script (អក្សរខ្មែរ) with proper spacing and spelling. For English speech, output English.',
+    '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
     '4. HIGH-SENSITIVITY ACOUSTIC EXTRACTION: Listen with maximum sensitivity to all audio channels. Even if the voice is quiet, muffled, whispered, speaking fast, singing, chanting, talking over an intro, or partially masked by background music, sound effects, beats, or ambient noise, you MUST detect and transcribe all spoken words verbatim.',
     '5. COMPLETE RECORDING CONTINUITY & VIRAL VIDEO HOOKS: Transcribe the entire duration verbatim from start to finish without stopping. Viral social media videos frequently begin with a 1-sentence opening hook, followed by a dramatic sound effect, laugh track, musical break, or scene transition, after which the narration continues. You MUST NOT STOP after the opening hook sentence. Keep listening past all pauses, music stingers, and sound effects all the way to the absolute end of the media.',
     '6. COMPILATIONS, COUNTDOWNS & MULTI-SCENE CONTINUITY: For countdowns and list videos (e.g. "Number 10" or "Number 9" down to "Number 1"), you MUST transcribe every single entry all the way through the final #1 reveal and outro conclusion. Never stop early at an intermediate number like #2 or #3. There are often 5-15 second transition pauses, action clips, or music between list numbers; continue listening past any pauses and transcribe all speech to the absolute end of the media.',

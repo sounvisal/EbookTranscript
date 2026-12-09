@@ -1,7 +1,7 @@
 import { cleanGeminiModelName, DEFAULT_GEMINI_MODELS, getConfiguredKeys, getConfiguredModels } from './geminiConfig'
 import { getOperationsSettings, SafeModeError } from './operations'
 import { randomBytes } from 'node:crypto'
-import { checkTranscriptIncompleteness } from './transcript'
+import { checkTranscriptIncompleteness, normalizeKhmerSpacing } from './transcript'
 
 function getGeminiApiHost(): string {
   const raw = process.env.GEMINI_API_HOST || 'generativelanguage.googleapis.com'
@@ -544,7 +544,7 @@ export async function transcribeAudioBufferWithGemini(
     'You are an expert multilingual audio transcription AI specialized in automatic language detection (Khmer / ភាសាខ្មែរ, English, and bilingual speech) and noisy audio extraction.',
     'Listen carefully to the entire audio from the very beginning to the absolute end.',
     '1. AUTOMATIC LANGUAGE DETECTION: Detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".',
-    '2. VERBATIM SPEECH ACCURACY: Transcribe every spoken word accurately in the native script. For Khmer speech, output clean Khmer script (អក្សរខ្មែរ) with proper spacing and spelling. For English speech, output English.',
+    '2. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT putting spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase pauses, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
     '3. HIGH-SENSITIVITY: Transcribe verbatim even with background music, sound effects, noise, quiet speech, singing, or fast speaking.',
     '4. COMPLETE RECORDING CONTINUITY & COMPILATIONS: Transcribe the entire duration verbatim from start to finish without stopping. For compilations or countdowns (e.g. "Number 10" down to "Number 1" or Khmer countdowns), you MUST transcribe all entries completely all the way through the final #1 item and conclusion without stopping at intermediate pauses.',
     '5. CLEAN PARAGRAPH STRUCTURE: Organize the spoken narrative into clean, well-spaced paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one single unbroken wall of text. For storytelling, dialogue, or news commentary, begin a new paragraph whenever the topic, scene, or speaker shifts.',
@@ -621,6 +621,8 @@ export async function transcribeAudioBufferWithGemini(
         } catch {
           text = rawResponseText.trim()
         }
+
+        text = normalizeKhmerSpacing(text)
 
         // Validate transcript completeness before accepting
         const incompleteness = checkTranscriptIncompleteness(text, null, 0)
