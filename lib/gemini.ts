@@ -1,7 +1,7 @@
 import { cleanGeminiModelName, DEFAULT_GEMINI_MODELS, getConfiguredKeys, getConfiguredModels } from './geminiConfig'
 import { getOperationsSettings, SafeModeError } from './operations'
 import { randomBytes } from 'node:crypto'
-import { checkTranscriptIncompleteness, normalizeKhmerSpacing } from './transcript'
+import { checkTranscriptIncompleteness, normalizeKhmerSpacing, parseStructuredTranscriptText } from './transcript'
 
 function getGeminiApiHost(): string {
   const raw = process.env.GEMINI_API_HOST || 'generativelanguage.googleapis.com'
@@ -548,7 +548,7 @@ export async function transcribeAudioBufferWithGemini(
     '3. HIGH-SENSITIVITY: Transcribe verbatim even with background music, sound effects, noise, quiet speech, singing, or fast speaking.',
     '4. COMPLETE RECORDING CONTINUITY & COMPILATIONS: Transcribe the entire duration verbatim from start to finish without stopping. For compilations or countdowns (e.g. "Number 10" down to "Number 1" or Khmer countdowns), you MUST transcribe all entries completely all the way through the final #1 item and conclusion without stopping at intermediate pauses.',
     '5. CLEAN PARAGRAPH STRUCTURE: Organize the spoken narrative into clean, well-spaced paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one single unbroken wall of text. For storytelling, dialogue, or news commentary, begin a new paragraph whenever the topic, scene, or speaker shifts.',
-    'Format strictly as JSON with this exact shape:',
+    'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
     '{"language":"Khmer","text":"First paragraph of transcript.\\n\\nSecond paragraph of transcript."}',
     'Only return empty text if the audio is 100% complete dead silence or pure instrumental music with zero human words.'
   ].join(' ')
@@ -611,14 +611,11 @@ export async function transcribeAudioBufferWithGemini(
           }
         }
 
-        let text = ''
-        let language = 'auto'
-        try {
-          const cleanedJson = rawResponseText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()
-          const parsed = JSON.parse(cleanedJson)
-          text = parsed.text || ''
-          language = parsed.language || 'auto'
-        } catch {
+        const structured = parseStructuredTranscriptText(rawResponseText)
+        let text = structured?.text || ''
+        const language = structured?.language || 'auto'
+
+        if (!text && !/^\s*(?:```(?:json)?\s*)?\{\s*"(?:language|text|transcript)"/i.test(rawResponseText)) {
           text = rawResponseText.trim()
         }
 

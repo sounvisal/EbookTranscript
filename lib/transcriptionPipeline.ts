@@ -406,7 +406,7 @@ const BASE_TRANSCRIPTION_PROMPT = [
   '8. CLEAN PARAGRAPH STRUCTURE: Organize the output text into clean, readable paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one long continuous unbroken wall of text.',
   '9. NUMERIC SECONDS TIMESTAMPS: Every start and end timestamp in "segments" must be a raw number in seconds (e.g. 0.0, 4.5, 38.2, 145.6). Do NOT use formatted colon strings like "2:30".',
   '10. QUOTATION MARKS: Inside transcript text strings, use single quotes (\'quote\') or properly escaped quotes (\\"quote\\") for spoken dialogue so that JSON formatting is strictly valid.',
-  'Format strictly as JSON with this exact shape:',
+  'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
   '{"language":"Khmer","text":"Full continuous transcript text here","segments":[{"start":0.0,"end":4.5,"text":"phrase"}]}',
   'Ensure "text" contains the complete continuous transcript, and "segments" contains all timestamped phrases.',
   'Only return empty segments if the audio is 100% complete dead silence or pure instrumental music with absolutely zero human vocal sounds or words.'
@@ -462,7 +462,7 @@ function buildTranscriptionPrompt(options?: TranscribeOptions): string {
 
   promptParts.push(
     '12. QUOTATION MARKS: Inside transcript text strings, use single quotes (\'quote\') or properly escaped quotes (\\"quote\\") for spoken dialogue so that JSON formatting is strictly valid.',
-    'Format strictly as JSON with this exact shape:',
+    'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
     '{"language":"Khmer","text":"Full continuous transcript text here","segments":[{"start":0.0,"end":4.5,"text":"phrase"}]}',
     'Ensure "text" contains the complete continuous transcript, and "segments" contains all timestamped phrases.',
     'Only return empty segments if the audio is 100% complete dead silence or pure instrumental music with absolutely zero human vocal sounds or words.'
@@ -786,7 +786,7 @@ async function transcribeWithKey(
             `CRITICAL OPENING RETRIEVAL: You are transcribing the very beginning of this media recording from 0:00.0 to ${Math.round(firstStart + 1.0)}s.`,
             `The speech from ${Math.round(firstStart * 10) / 10}s onward is already transcribed starting with: "${firstSnippet}".`,
             `Listen with high acoustic sensitivity from 0:00.0 to ${Math.round(firstStart + 1.0)}s. Even if spoken over intro music, sound effects, or beats, transcribe all opening speech spoken before "${firstSnippet}".`,
-            'Format strictly as JSON with this exact shape:',
+            'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
             `{"language":"${parsedTranscript.language || 'auto'}","text":"Opening transcript words here","segments":[{"start":0.0,"end":${Math.round(firstStart * 10) / 10},"text":"phrase"}]}`,
             `End timestamps must not exceed ${Math.round((firstStart + 1.0) * 10) / 10}s.`
           ].join(' ')
@@ -873,7 +873,7 @@ async function transcribeWithKey(
             lastWords ? `The transcribed speech up to this point ended around ${startOffset}s with: "...${lastWords}".` : '',
             isCountdownInProgress ? `A countdown list is in progress! The final reveal (#1 / Number One / លេខ ១) and concluding dialogue occur between ${startOffset}s and ${targetEndText}. Transcribe all remaining entries and conclusion without stopping.` : '',
             `Listen carefully to all audio from ${startOffset}s to ${targetEndText} and transcribe any remaining spoken dialogue verbatim into the native script.`,
-            'Format strictly as JSON with this exact shape:',
+            'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
             `{"language":"${parsedTranscript.language || 'auto'}","text":"Remaining continuous transcript text here","segments":[{"start":${startOffset},"end":${startOffset + 5},"text":"phrase"}]}`,
             `Start timestamps must continue from ${startOffset}s.`
           ].filter(Boolean).join(' ')

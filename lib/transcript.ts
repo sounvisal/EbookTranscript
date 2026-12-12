@@ -129,6 +129,8 @@ function decodeLooseJsonString(value: string) {
     return JSON.parse(`"${value}"`) as string
   } catch {
     return value
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\u(?![0-9a-fA-F]{4})[0-9a-fA-F]{0,3}/g, '')
       .replace(/\\"/g, '"')
       .replace(/\\n/g, '\n')
       .replace(/\\r/g, '\r')
@@ -226,7 +228,8 @@ function parseLooseStructuredTranscript(value: string): StructuredTranscriptPayl
   if (segments.length === 0) {
     const topLevelTextMatch =
       value.match(/"(?:text|transcript)"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"(?:segments|language|duration)"|\s*\}\s*$)/i) ||
-      value.match(/"(?:text|transcript)"\s*:\s*"((?:\\.|[^"\\])*)"/i)
+      value.match(/"(?:text|transcript)"\s*:\s*"((?:\\.|[^"\\])*)"/i) ||
+      value.match(/"(?:text|transcript)"\s*:\s*"([\s\S]*)$/i)
     if (topLevelTextMatch) {
       topLevelText = decodeLooseJsonString(topLevelTextMatch[1]).trim()
     }
