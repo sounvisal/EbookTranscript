@@ -11,6 +11,7 @@ import { transcribeAudioBufferWithGemini } from './gemini'
 import { extractYouTubeMedia, extractYouTubeTranscript } from './youtube'
 import { getConfiguredKeys } from './geminiConfig'
 import { normalizeKhmerSpacing } from './transcript'
+import { extractSpeechAudio } from './audio'
 
 
 type TelegramAlertParams = {
@@ -39,6 +40,32 @@ const lastAlerts = new Map<string, number>()
 // Sliding window error spike detection (>=3 errors within 10 minutes)
 const recentErrorTimestamps: number[] = []
 let lastSpikeAlertSent = 0
+
+const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org'
+
+export function getTelegramApiBase(): string {
+  const raw = (process.env.TELEGRAM_API_BASE_URL || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '')
+  if (!raw) return DEFAULT_TELEGRAM_API_BASE
+  try {
+    const parsed = new URL(raw)
+    const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'
+    if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocal)) {
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+    }
+  } catch {}
+  return DEFAULT_TELEGRAM_API_BASE
+}
+
+export function getTelegramMaxFileSizeMb(): number {
+  const isCustomServer = getTelegramApiBase() !== DEFAULT_TELEGRAM_API_BASE
+  const configured = Number.parseInt(process.env.TELEGRAM_MAX_FILE_SIZE_MB || '', 10)
+  if (!isCustomServer) {
+    // Telegram's official cloud Bot API caps getFile downloads at 20 MB.
+    return Number.isFinite(configured) && configured > 0 ? Math.min(configured, 20) : 20
+  }
+  // Self-hosted telegram-bot-api supports up to 2000 MB (default 200 MB to stay safe in serverless RAM).
+  return Number.isFinite(configured) && configured > 0 ? Math.min(configured, 2000) : 200
+}
 
 export function getBotCredentials() {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim().replace(/["'\r\n]/g, '')
@@ -75,7 +102,7 @@ async function checkAndSendSpikeAlert(token: string, chatId: string, endpoint?: 
     ].filter(Boolean).join('\n')
 
     try {
-      await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -175,7 +202,7 @@ export async function sendTelegramErrorAlert(params: TelegramAlertParams): Promi
   const message = lines.join('\n')
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -264,7 +291,7 @@ export async function sendTelegramFleetEmergencyAlert(params: {
   ]
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -305,7 +332,7 @@ export async function sendTelegramFleetRecoveryAlert(params: {
   ]
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -372,7 +399,7 @@ export async function sendTelegramUserAlert(params: TelegramUserAlertParams): Pr
   ].filter(Boolean)
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -735,7 +762,7 @@ export async function sendTelegramDailyReport(
 
     const message = lines.join('\n')
 
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -820,7 +847,7 @@ export async function sendTelegramTestAlert(): Promise<{ success: boolean; error
   ].join('\n')
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1005,7 +1032,7 @@ export async function sendTelegramMessage(
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -1017,7 +1044,7 @@ export async function sendTelegramMessage(
       if (body.reply_markup && (data.description?.includes('BUTTON') || data.description?.includes('markup') || data.description?.includes('reply_markup'))) {
         console.warn('[Telegram] Retrying sendMessage without reply_markup fallback...')
         delete body.reply_markup
-        const retryRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        const retryRes = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
@@ -1037,7 +1064,7 @@ export async function deleteTelegramMessage(chatId: string | number, messageId: 
   const { token } = getBotCredentials()
   if (!token || !messageId) return false
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/deleteMessage`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/deleteMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId })
@@ -1069,7 +1096,7 @@ export async function editTelegramMessage(
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/editMessageText`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -1106,7 +1133,7 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
     `4️⃣ <b>Paste YouTube Link:</b> Send any YouTube or Shorts URL for instant transcript extraction.`,
     '',
     `⚡ <i>Audio & video are processed by Signal AI speech engine and automatically synchronized to your Cloud Web History.</i>`,
-    `💡 <i>Files up to 20 MB are supported directly in this chat. For larger files up to 2 GB, use the Web App.</i>`
+    `💡 <i>Files up to ${getTelegramMaxFileSizeMb()} MB are supported directly in this chat. For larger files up to 2 GB, use the Web App.</i>`
   ].join('\n')
 
   const inlineKeyboard = [
@@ -1435,7 +1462,7 @@ export async function answerTelegramCallback(
   const { token } = getBotCredentials()
   if (!token) return false
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/answerCallbackQuery`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1478,7 +1505,7 @@ export async function sendTelegramChatAction(
   const { token } = getBotCredentials()
   if (!token) return false
   try {
-    await fetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+    await fetch(`${getTelegramApiBase()}/bot${token}/sendChatAction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, action })
@@ -1579,7 +1606,7 @@ export async function sendTelegramDocument(
 
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendDocument`, {
       method: 'POST',
       body: formData
     })
@@ -1764,21 +1791,32 @@ export async function handleTelegramAudioUpload(params: {
   }
 
 
-  // 1. Check file size limit (Telegram Bot API allows up to 20MB downloads)
-  if (params.fileSize && params.fileSize > 20 * 1024 * 1024) {
+  const maxFileMb = getTelegramMaxFileSizeMb()
+  const maxFileBytes = maxFileMb * 1024 * 1024
+  const webUploadUrl = `${(process.env.NEXTAUTH_URL || 'https://ebook-transcript.vercel.app').replace(/\/$/, '')}/transcribe`
+
+  const sendFileTooLargeNotice = async () => {
+    const actualMb = params.fileSize ? ` (${(params.fileSize / (1024 * 1024)).toFixed(1)} MB)` : ''
+    const isCloudLimit = getTelegramApiBase() === DEFAULT_TELEGRAM_API_BASE
     await sendTelegramResponse(
       params.chatId,
       [
-        `⚠️ <b>File size exceeds Telegram limit:</b>`,
-        `Telegram Bot API limits direct bot downloads to 20MB.`,
+        `⚠️ <b>File is too large for Telegram (${maxFileMb} MB limit)${actualMb}</b>`,
+        isCloudLimit
+          ? `Telegram's Bot API caps direct bot downloads at 20 MB.`
+          : `Current bot download limit is ${maxFileMb} MB.`,
         '',
-        `💡 <i>For large multi-hour recordings, upload directly to the Web Dashboard (which supports up to 2GB):</i>`,
-        `🌐 https://ebook-transcript.vercel.app`
+        `💡 <i>Tap below to upload directly in the Web App (up to 2 GB), or send a YouTube link instead.</i>`
       ].join('\n'),
-      undefined,
-      true,
+      [[{ text: '📤 Upload Large File (up to 2 GB)', url: webUploadUrl }]],
+      false,
       params.replyToMessageId
     )
+  }
+
+  // 1. Check file size limit before starting download
+  if (params.fileSize && params.fileSize > maxFileBytes) {
+    await sendFileTooLargeNotice()
     return false
   }
 
@@ -1801,41 +1839,89 @@ export async function handleTelegramAudioUpload(params: {
     mimeType = lowerName.endsWith('.mp4') ? 'video/mp4' : lowerName.endsWith('.mov') ? 'video/quicktime' : 'video/webm'
   }
 
-  // 3. Send progress acknowledgment (auto-deleted upon completion)
+  // 3. Fire loading ack, getFile lookup, user lookup, and typing indicator in parallel
   const sizeMb = params.fileSize ? ` (${(params.fileSize / (1024 * 1024)).toFixed(1)} MB)` : ''
-  const loading = await sendTelegramMessage(
+  const apiBase = getTelegramApiBase()
+  void sendTelegramChatAction(params.chatId, 'typing')
+
+  // Run DB user lookup in the background during download + transcription (never blocks start or delivery)
+  const dbUserPromise = getOrCreateTelegramUser(params.sender || { id: params.chatId }).catch((err) => {
+    console.error('[Telegram Audio Handler] Failed to get/create user:', err)
+    return null
+  })
+
+  let loadingMsgId: number | undefined
+  const loadingPromise = sendTelegramMessage(
     params.chatId,
     [
       `🎙️ <b>Signal AI Speech Engine</b>`,
       `📁 <code>${escapeHtml(fileName)}</code>${sizeMb}`,
       '',
-      `⏳ <i>Downloading audio & transcribing verbatim in Khmer / English...</i>`,
-      `Please wait a few seconds ⚡`
+      `⏳ <i>Downloading & transcribing...</i>`
     ].join('\n'),
     undefined,
     false,
     params.replyToMessageId
-  )
-  const loadingMsgId = loading.messageId
-  await sendTelegramChatAction(params.chatId, 'typing')
+  ).then((res) => {
+    loadingMsgId = res.messageId
+    return res
+  }).catch(() => ({ success: false as const, messageId: undefined }))
+
+  const clearLoading = async () => {
+    const res = await loadingPromise
+    const id = res.messageId ?? loadingMsgId
+    if (id) {
+      loadingMsgId = undefined
+      await deleteTelegramMessage(params.chatId, id)
+    }
+  }
 
   try {
+    const fileInfoRes = await fetch(`${apiBase}/bot${token}/getFile?file_id=${encodeURIComponent(params.fileId)}`, {
+      signal: AbortSignal.timeout(30_000)
+    })
     // 4. Resolve download URL from Telegram
-    const fileInfoRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${params.fileId}`)
     const fileInfo = await fileInfoRes.json()
     if (!fileInfo.ok || !fileInfo.result?.file_path) {
-      throw new Error(fileInfo.description || 'Unable to locate media file on Telegram servers.')
+      const desc = String(fileInfo.description || '')
+      if (/file is too big/i.test(desc)) {
+        await Promise.all([clearLoading(), sendFileTooLargeNotice()])
+        return false
+      }
+      throw new Error(desc || 'Unable to locate media file on Telegram servers.')
     }
 
-    const filePath = fileInfo.result.file_path
+    const filePath = String(fileInfo.result.file_path).replace(/^\/+/, '')
 
-    // 5. Download binary audio buffer
-    const audioRes = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`)
+    // 5. Download binary media buffer
+    const audioRes = await fetch(`${apiBase}/file/bot${token}/${filePath}`, {
+      signal: AbortSignal.timeout(120_000)
+    })
     if (!audioRes.ok) {
       throw new Error(`Failed to download audio from Telegram (HTTP ${audioRes.status})`)
     }
-    const arrayBuffer = await audioRes.arrayBuffer()
-    const buffer = Buffer.from(arrayBuffer)
+    const rawBuffer = Buffer.from(await audioRes.arrayBuffer())
+    if (rawBuffer.byteLength > maxFileBytes) {
+      await Promise.all([clearLoading(), sendFileTooLargeNotice()])
+      return false
+    }
+
+    // 5b. Strip video tracks / compress oversized audio into lightweight mono MP3 (~10-20x smaller & faster)
+    let uploadBuffer: Buffer = rawBuffer
+    let uploadMimeType = mimeType
+    let uploadFileName = fileName
+    let extractedDuration = 0
+    if (mimeType.startsWith('video/') || rawBuffer.byteLength > 8 * 1024 * 1024) {
+      const extracted = await extractSpeechAudio({
+        buffer: rawBuffer,
+        mimeType,
+        displayName: fileName
+      })
+      uploadBuffer = extracted.buffer
+      uploadMimeType = extracted.mimeType
+      uploadFileName = extracted.displayName
+      extractedDuration = extracted.durationSeconds || 0
+    }
 
     // 6. Transcribe with Gemini across key fleet
     const configuredKeys = getConfiguredKeys()
@@ -1843,87 +1929,85 @@ export async function handleTelegramAudioUpload(params: {
     const preferredKeyIndex = configuredKeys.length > 0 ? Math.abs(keySeed) % configuredKeys.length : 0
 
     const { text, language, model, keyIndex } = await transcribeAudioBufferWithGemini(
-      buffer,
-      mimeType,
-      fileName,
+      uploadBuffer,
+      uploadMimeType,
+      uploadFileName,
       {
         preferredKeyIndex,
-        durationSeconds: params.durationSeconds
+        durationSeconds: params.durationSeconds || extractedDuration || undefined
       }
     )
 
     if (!text || !text.trim()) {
-      if (loadingMsgId) await deleteTelegramMessage(params.chatId, loadingMsgId)
-      await sendTelegramResponse(
-        params.chatId,
-        `⚠️ <b>No audible speech detected:</b> The audio file appears to contain silence or background noise with no distinguishable words.`,
-        undefined,
-        true,
-        params.replyToMessageId
-      )
+      await Promise.all([
+        clearLoading(),
+        sendTelegramResponse(
+          params.chatId,
+          `⚠️ <b>No audible speech detected:</b> The audio file appears to contain silence or background noise with no distinguishable words.`,
+          undefined,
+          false,
+          params.replyToMessageId
+        )
+      ])
       return true
     }
 
-    // 7. Calculate metrics, format clean readable paragraphs, and save to Database
+    // 7. Format clean readable paragraphs and deliver IMMEDIATELY while saving to DB & deleting loading message in parallel
     const formattedText = formatCleanParagraphs(text)
     const wordCount = formattedText.trim().split(/\s+/).filter(Boolean).length
-    const durationSeconds = params.durationSeconds || Math.max(1, Math.round(buffer.length / 16000))
+    const durationSeconds = params.durationSeconds || extractedDuration || Math.max(1, Math.round(rawBuffer.length / 16000))
     const actualKeyIndex = typeof keyIndex === 'number' ? keyIndex : preferredKeyIndex
-
-    // Resolve or create user in database
-    const dbUser = await getOrCreateTelegramUser(params.sender || { id: params.chatId }).catch((err) => {
-      console.error('[Telegram Audio Handler] Failed to get/create user:', err)
-      return null
-    })
-
-    // Save clean paragraphs to prisma.transcript (accessible in Web History and User Directory)
-    await prisma.transcript.create({
-      data: {
-        text: formattedText,
-        source: 'telegram-bot',
-        filename: fileName,
-        duration: durationSeconds,
-        wordCount,
-        language,
-        userId: dbUser?.id || null
-      }
-    }).catch((e) => console.error('[Telegram DB Sync] Transcript save error:', e))
-
-    // Save to prisma.usageMetric (telemetry & per-user quota calculation)
     const ext = fileName.split('.').pop()?.toLowerCase() || 'audio'
-    await prisma.usageMetric.create({
-      data: {
-        userId: dbUser?.id || null,
-        model,
-        keyIndex: actualKeyIndex,
-        inputType: 'telegram',
-        fileFormat: ext,
-        fileSizeBytes: buffer.length,
-        durationSeconds,
-        wordCount,
-        status: 'success'
-      }
-    }).catch((e) => console.error('[Telegram DB Sync] Usage metric save error:', e))
+    const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
 
-    // Auto-delete the loading message so only the clean final transcript shows in chat
-    if (loadingMsgId) {
-      await deleteTelegramMessage(params.chatId, loadingMsgId)
+    const saveToDb = async () => {
+      const dbUser = await dbUserPromise
+      await Promise.all([
+        prisma.transcript.create({
+          data: {
+            text: formattedText,
+            source: 'telegram-bot',
+            filename: fileName,
+            duration: durationSeconds,
+            wordCount,
+            language,
+            userId: dbUser?.id || null
+          }
+        }).catch((e) => console.error('[Telegram DB Sync] Transcript save error:', e)),
+        prisma.usageMetric.create({
+          data: {
+            userId: dbUser?.id || null,
+            model,
+            keyIndex: actualKeyIndex,
+            inputType: 'telegram',
+            fileFormat: ext,
+            fileSizeBytes: rawBuffer.length,
+            durationSeconds,
+            wordCount,
+            status: 'success'
+          }
+        }).catch((e) => console.error('[Telegram DB Sync] Usage metric save error:', e))
+      ])
     }
 
-    // 8. Deliver ONLY the clean transcript text replying directly to the user's audio/video file
-    const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
-    const delivered = await deliverCleanTelegramTranscript({
-      chatId: params.chatId,
-      formattedText,
-      docName,
-      replyToMessageId: params.replyToMessageId
-    })
+    const [delivered] = await Promise.all([
+      deliverCleanTelegramTranscript({
+        chatId: params.chatId,
+        formattedText,
+        docName,
+        replyToMessageId: params.replyToMessageId
+      }),
+      clearLoading(),
+      saveToDb()
+    ])
+
     if (delivered && params.batchJobId !== undefined) {
       await markTelegramBatchJobCompleted(params.chatId, params.batchJobId)
     }
 
     return true
   } catch (err) {
+    await loadingPromise
     if (loadingMsgId) {
       await deleteTelegramMessage(params.chatId, loadingMsgId)
     }

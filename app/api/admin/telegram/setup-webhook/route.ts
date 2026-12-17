@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getServerSession } from 'next-auth'
 import { authOptions, isUserAdmin } from '@/lib/auth'
-import { getBotCredentials, handleTelegramWelcome } from '@/lib/telegram'
+import { getBotCredentials, getTelegramApiBase, handleTelegramWelcome } from '@/lib/telegram'
 
 export const dynamic = 'force-dynamic'
 
@@ -19,12 +19,13 @@ export async function GET() {
     }, { status: 400 })
   }
 
+  const apiBase = getTelegramApiBase()
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`)
+    const res = await fetch(`${apiBase}/bot${token}/getWebhookInfo`)
     const data = await res.json()
 
     // Also get Bot profile info
-    const meRes = await fetch(`https://api.telegram.org/bot${token}/getMe`)
+    const meRes = await fetch(`${apiBase}/bot${token}/getMe`)
     const meData = await meRes.json().catch(() => ({}))
 
     return NextResponse.json({
@@ -87,8 +88,9 @@ export async function POST(req: Request) {
     )
   }
 
+  const apiBase = getTelegramApiBase()
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+    const res = await fetch(`${apiBase}/bot${token}/setWebhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -108,14 +110,14 @@ export async function POST(req: Request) {
     }
 
     // Ensure Telegram Menu button is set to native commands list (NOT a mini app)
-    fetch(`https://api.telegram.org/bot${token}/setChatMenuButton`, {
+    fetch(`${apiBase}/bot${token}/setChatMenuButton`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ menu_button: { type: 'commands' } })
     }).catch(() => {})
 
     // Sync bot commands with /start at the top
-    fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+    fetch(`${apiBase}/bot${token}/setMyCommands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -171,7 +173,7 @@ export async function DELETE() {
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`)
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/deleteWebhook`)
     const data = await res.json()
     return NextResponse.json({
       success: data.ok,

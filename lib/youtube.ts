@@ -8,7 +8,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { MAX_MEDIA_UPLOAD_BYTES } from '@/lib/uploadLimits'
+import { MAX_SERVER_BUFFER_BYTES } from '@/lib/uploadLimits'
 import { normalizeTranscriptSegments, type TranscriptSegment } from './transcript'
 
 export type ExtractedYouTubeMedia = {
@@ -634,7 +634,7 @@ export async function extractYouTubeTranscript(
  */
 export async function extractYouTubeMedia(
   urlValue: string,
-  maxBytes: number = MAX_MEDIA_UPLOAD_BYTES
+  maxBytes: number = MAX_SERVER_BUFFER_BYTES
 ): Promise<ExtractedYouTubeMedia> {
   if (!isValidYouTubeUrl(urlValue)) {
     throw new Error('Invalid YouTube video URL.')

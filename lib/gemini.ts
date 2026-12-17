@@ -554,26 +554,35 @@ export async function transcribeAudioBufferWithGemini(
   ].join(' ')
 
   let lastError: Error | null = null
+  const INLINE_LIMIT_BYTES = 10 * 1024 * 1024 // 10 MB raw (~13.3 MB base64, safely under Gemini's 20 MB inline payload cap)
+  const useInline = buffer.length <= INLINE_LIMIT_BYTES
+  const inlineBase64 = useInline ? buffer.toString('base64') : null
+  const host = getGeminiApiHost()
+  const inlineHosts = host !== 'generativelanguage.googleapis.com'
+    ? [host, 'generativelanguage.googleapis.com']
+    : [host]
 
   for (const { index: keyIdx, key: apiKey } of orderedKeys) {
-    for (const modelName of models) {
-      const t0 = Date.now()
-      try {
-        let rawResponseText = ''
+    const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
+    let uploadedFile: GeminiFile | null = null
 
-        if (buffer.length <= 8 * 1024 * 1024) {
-          const host = getGeminiApiHost()
-          const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
-          const url = `https://${host}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`
+    try {
+      // Upload large media ONCE per key and reuse across all fallback models on that key
+      if (!useInline) {
+        const uploadRes = await uploadGeminiFile(cleanKey, { buffer, mimeType, displayName })
+        uploadedFile = uploadRes.file
+        if (uploadedFile.state && uploadedFile.state !== GEMINI_FILE_STATE_ACTIVE) {
+          uploadedFile = await waitForGeminiFile(cleanKey, uploadedFile.name)
+        }
+      }
 
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-client': GEMINI_API_CLIENT,
-              'x-goog-api-key': cleanKey
-            },
-            body: JSON.stringify({
+      for (const modelName of models) {
+        const t0 = Date.now()
+        try {
+          let rawResponseText = ''
+
+          if (useInline && inlineBase64 !== null) {
+            const payloadBody = JSON.stringify({
               contents: [
                 {
                   parts: [
@@ -581,7 +590,7 @@ export async function transcribeAudioBufferWithGemini(
                     {
                       inlineData: {
                         mimeType,
-                        data: buffer.toString('base64')
+                        data: inlineBase64
                       }
                     }
                   ]
@@ -590,60 +599,86 @@ export async function transcribeAudioBufferWithGemini(
               safetySettings: PERMISSIVE_SAFETY_SETTINGS,
               generationConfig: buildGeminiGenerationConfig(modelName, 'application/json')
             })
-          })
 
-          const data = await res.json()
-          if (!res.ok) {
-            throw new Error(data.error?.message || `Gemini HTTP ${res.status}`)
-          }
-          rawResponseText = extractTextFromGenerateContentResponse(data)
-        } else {
-          const uploadRes = await uploadGeminiFile(apiKey, { buffer, mimeType, displayName })
-          try {
-            rawResponseText = await generateGeminiTranscript(apiKey, {
+            let inlineErr: unknown = null
+            for (const targetHost of inlineHosts) {
+              try {
+                const url = `https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`
+                const res = await fetch(url, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-client': GEMINI_API_CLIENT,
+                    'x-goog-api-key': cleanKey
+                  },
+                  body: payloadBody,
+                  signal: AbortSignal.timeout(90_000)
+                })
+
+                const data = await res.json().catch(() => ({}))
+                if (!res.ok) {
+                  throw new Error(data.error?.message || `Gemini HTTP ${res.status}`)
+                }
+                rawResponseText = extractTextFromGenerateContentResponse(data)
+                inlineErr = null
+                break
+              } catch (err) {
+                inlineErr = err
+                if (targetHost === inlineHosts[inlineHosts.length - 1]) throw err
+              }
+            }
+            if (inlineErr) throw inlineErr
+          } else if (uploadedFile) {
+            rawResponseText = await generateGeminiTranscript(cleanKey, {
               modelName,
               prompt,
-              fileUri: uploadRes.file.uri,
-              mimeType
+              fileUri: uploadedFile.uri,
+              mimeType: uploadedFile.mimeType || mimeType
             })
-          } finally {
-            deleteGeminiFile(apiKey, uploadRes.file.name).catch(() => {})
+          }
+
+          const structured = parseStructuredTranscriptText(rawResponseText)
+          let text = structured?.text || ''
+          const language = structured?.language || 'auto'
+
+          if (!text && !/^\s*(?:```(?:json)?\s*)?\{\s*"(?:language|text|transcript)"/i.test(rawResponseText)) {
+            text = rawResponseText.trim()
+          }
+
+          text = normalizeKhmerSpacing(text)
+
+          // Validate transcript completeness before accepting
+          const incompleteness = checkTranscriptIncompleteness(text, null, 0)
+          if (incompleteness.isIncomplete && models.indexOf(modelName) < models.length - 1) {
+            console.warn(`[Gemini Transcribe] Model ${modelName} returned incomplete transcript (${incompleteness.reason}); failing over to next model...`)
+            continue
+          }
+
+          const latencyMs = Date.now() - t0
+          recordKeySuccess(keyIdx)
+          recordModelSuccess(modelName, latencyMs)
+
+          return { text, language, model: modelName, keyIndex: keyIdx }
+        } catch (err) {
+          const latencyMs = Date.now() - t0
+          lastError = err instanceof Error ? err : new Error(String(err))
+          recordModelFailure({ model: modelName, error: lastError, latencyMs, skipTelegramAlert: true })
+          console.warn(`[Gemini Transcribe] Failover from ${modelName} on Key #${keyIdx + 1}:`, lastError.message)
+          const is429 = /429|resource_exhausted|rate limit|quota/i.test(lastError.message)
+          if (is429 && keys.length > 1) {
+            recordKeyFailure(keyIdx, lastError)
+            console.warn(`[Gemini Transcribe] Key #${keyIdx + 1} hit 429 rate limit. Rotating immediately to next fleet key.`)
+            break
           }
         }
-
-        const structured = parseStructuredTranscriptText(rawResponseText)
-        let text = structured?.text || ''
-        const language = structured?.language || 'auto'
-
-        if (!text && !/^\s*(?:```(?:json)?\s*)?\{\s*"(?:language|text|transcript)"/i.test(rawResponseText)) {
-          text = rawResponseText.trim()
-        }
-
-        text = normalizeKhmerSpacing(text)
-
-        // Validate transcript completeness before accepting
-        const incompleteness = checkTranscriptIncompleteness(text, null, 0)
-        if (incompleteness.isIncomplete && models.indexOf(modelName) < models.length - 1) {
-          console.warn(`[Gemini Transcribe] Model ${modelName} returned incomplete transcript (${incompleteness.reason}); failing over to next model...`)
-          continue
-        }
-
-        const latencyMs = Date.now() - t0
-        recordKeySuccess(keyIdx)
-        recordModelSuccess(modelName, latencyMs)
-
-        return { text, language, model: modelName, keyIndex: keyIdx }
-      } catch (err) {
-        const latencyMs = Date.now() - t0
-        lastError = err instanceof Error ? err : new Error(String(err))
-        recordModelFailure({ model: modelName, error: lastError, latencyMs, skipTelegramAlert: true })
-        console.warn(`[Gemini Transcribe] Failover from ${modelName} on Key #${keyIdx + 1}:`, lastError.message)
-        const is429 = /429|resource_exhausted|rate limit|quota/i.test(lastError.message)
-        if (is429 && keys.length > 1) {
-          recordKeyFailure(keyIdx, lastError)
-          console.warn(`[Gemini Transcribe] Key #${keyIdx + 1} hit 429 rate limit. Rotating immediately to next fleet key.`)
-          break
-        }
+      }
+    } catch (uploadErr) {
+      lastError = uploadErr instanceof Error ? uploadErr : new Error(String(uploadErr))
+      recordKeyFailure(keyIdx, lastError)
+      console.warn(`[Gemini Transcribe] Upload failed on Key #${keyIdx + 1}:`, lastError.message)
+    } finally {
+      if (uploadedFile) {
+        deleteGeminiFile(cleanKey, uploadedFile.name).catch(() => {})
       }
     }
   }
