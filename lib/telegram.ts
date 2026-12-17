@@ -1590,6 +1590,154 @@ export async function sendTelegramDocument(
   }
 }
 
+const TELEGRAM_ACTIVE_JOB_TTL_MS = 6 * 60 * 1000 // Slightly above 300s maxDuration
+const TELEGRAM_DONE_JOB_TTL_MS = 15 * 60 * 1000
+const TELEGRAM_BATCH_SETTLE_MS = 1500
+
+export async function registerTelegramBatchJob(chatId: string | number, jobId: string | number): Promise<void> {
+  const identifier = `tg_active:${chatId}`
+  const token = `${identifier}:${jobId}`
+  const expires = new Date(Date.now() + TELEGRAM_ACTIVE_JOB_TTL_MS)
+  try {
+    await prisma.verificationToken.upsert({
+      where: { token },
+      update: { expires },
+      create: { identifier, token, expires }
+    })
+  } catch (err) {
+    console.warn('[Telegram Batch] Failed to register active job:', err)
+  }
+}
+
+async function markTelegramBatchJobCompleted(chatId: string | number, jobId: string | number): Promise<void> {
+  const identifier = `tg_done:${chatId}`
+  const token = `${identifier}:${jobId}`
+  const expires = new Date(Date.now() + TELEGRAM_DONE_JOB_TTL_MS)
+  try {
+    await prisma.verificationToken.upsert({
+      where: { token },
+      update: { expires },
+      create: { identifier, token, expires }
+    })
+  } catch (err) {
+    console.warn('[Telegram Batch] Failed to mark job completed:', err)
+  }
+}
+
+export async function finalizeTelegramBatchJob(chatId: string | number, jobId: string | number): Promise<void> {
+  const activeIdentifier = `tg_active:${chatId}`
+  const activeToken = `${activeIdentifier}:${jobId}`
+  const doneIdentifier = `tg_done:${chatId}`
+  const now = new Date()
+
+  let remaining = 0
+  try {
+    remaining = await prisma.$transaction(async (tx) => {
+      await tx.verificationToken.deleteMany({
+        where: {
+          OR: [
+            { token: activeToken },
+            { identifier: activeIdentifier, expires: { lte: now } }
+          ]
+        }
+      })
+      return tx.verificationToken.count({
+        where: { identifier: activeIdentifier, expires: { gt: now } }
+      })
+    })
+  } catch (err) {
+    console.warn('[Telegram Batch] Failed to release active job:', err)
+    return
+  }
+
+  if (remaining > 0) return
+
+  // Brief settle window so staggered files from the same Telegram batch register first
+  await new Promise((resolve) => setTimeout(resolve, TELEGRAM_BATCH_SETTLE_MS))
+
+  let completedCount = 0
+  const checkNow = new Date()
+  try {
+    completedCount = await prisma.$transaction(async (tx) => {
+      const stillActive = await tx.verificationToken.count({
+        where: { identifier: activeIdentifier, expires: { gt: checkNow } }
+      })
+      if (stillActive > 0) return 0
+
+      // Atomically claim and clear all completed markers for this chat
+      const claimed = await tx.verificationToken.deleteMany({
+        where: { identifier: doneIdentifier, expires: { gt: checkNow } }
+      })
+      await tx.verificationToken.deleteMany({
+        where: { identifier: doneIdentifier, expires: { lte: checkNow } }
+      })
+      return claimed.count
+    })
+  } catch (err) {
+    console.warn('[Telegram Batch] Failed to finalize completion check:', err)
+    return
+  }
+
+  if (completedCount <= 0) return
+
+  const completionText = completedCount === 1
+    ? `✅ <b>TRANSCRIPTION COMPLETE</b>`
+    : `✅ <b>TRANSCRIPTION COMPLETE</b>\nAll <b>${completedCount}</b> transcripts are ready.`
+
+  const inlineKeyboard: Array<Array<TelegramInlineKeyboardButton>> = [
+    [{ text: '🌐 View in Web History', url: 'https://ebook-transcript.vercel.app/history' }],
+    ...(isChatIdAdmin(chatId) ? [[{ text: '📊 Live Stats', callback_data: 'stats' }]] : [])
+  ]
+
+  await sendTelegramResponse(chatId, completionText, inlineKeyboard, false)
+}
+
+async function deliverCleanTelegramTranscript(params: {
+  chatId: string | number
+  formattedText: string
+  docName: string
+  replyToMessageId?: number
+}): Promise<boolean> {
+  const escaped = escapeHtml(params.formattedText)
+  // Telegram sendMessage limit is 4096 UTF-16 code units; reserve space for <blockquote> tags
+  if (escaped.length <= 4000) {
+    return sendTelegramResponse(
+      params.chatId,
+      `<blockquote>${escaped}</blockquote>`,
+      undefined,
+      false,
+      params.replyToMessageId
+    )
+  }
+
+  let rawSlice = params.formattedText.slice(0, 3600)
+  const lastBreak = rawSlice.lastIndexOf('\n\n')
+  if (lastBreak > 1800) {
+    rawSlice = rawSlice.slice(0, lastBreak)
+  }
+  while (rawSlice.length > 0 && escapeHtml(rawSlice).length > 3990) {
+    const nextLimit = Math.floor(rawSlice.length * 0.9)
+    const lastSpace = rawSlice.lastIndexOf(' ', nextLimit)
+    rawSlice = rawSlice.slice(0, lastSpace > 1000 ? lastSpace : nextLimit)
+  }
+
+  const previewSent = await sendTelegramResponse(
+    params.chatId,
+    `<blockquote>${escapeHtml(rawSlice)}...</blockquote>`,
+    undefined,
+    false,
+    params.replyToMessageId
+  )
+  const docSent = await sendTelegramDocument(
+    params.chatId,
+    params.docName,
+    params.formattedText,
+    undefined,
+    params.replyToMessageId
+  )
+  return previewSent || docSent
+}
+
 export async function handleTelegramAudioUpload(params: {
   chatId: string | number
   fileId: string
@@ -1600,6 +1748,7 @@ export async function handleTelegramAudioUpload(params: {
   sender?: TelegramSenderInfo
   replyToMessageId?: number
   updateId?: number
+  batchJobId?: string | number
 }): Promise<boolean> {
   const { token } = getBotCredentials()
   if (!token) return false
@@ -1761,51 +1910,16 @@ export async function handleTelegramAudioUpload(params: {
       await deleteTelegramMessage(params.chatId, loadingMsgId)
     }
 
-    // 8. Deliver final transcript back to chat in clean readable quoted paragraphs
-    const mins = Math.floor(durationSeconds / 60)
-    const secs = Math.round(durationSeconds % 60)
-    const durationStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
-    const keyInfo = typeof actualKeyIndex === 'number' ? ` (Key #${actualKeyIndex + 1})` : ''
-
-    const header = [
-      `✅ <b>TRANSCRIPTION COMPLETE</b>`,
-      `📁 <code>${escapeHtml(fileName)}</code>`,
-      `🌐 <b>Language:</b> <code>${escapeHtml(language)}</code>`,
-      `⏱ <b>Duration:</b> <code>${durationStr}</code> • <b>Words:</b> <code>${wordCount.toLocaleString()}</code>`,
-      `🤖 <b>Model:</b> <code>${escapeHtml(model)}${keyInfo}</code>`,
-      '',
-      '━━━━━━━━━━━━━━━━━━━━━',
-      ''
-    ].join('\n')
-
-    const inlineKeyboard: Array<Array<TelegramInlineKeyboardButton>> = [
-      [
-        ...(formattedText.length <= 256 ? [{ text: '📋 Copy Transcript', copy_text: { text: formattedText } }] : []),
-        { text: '🌐 View in Web History', url: 'https://ebook-transcript.vercel.app/history' }
-      ],
-      ...(isChatIdAdmin(params.chatId) ? [[{ text: '📊 Live Stats', callback_data: 'stats' }]] : [])
-    ]
-
-    // If text fits in Telegram's message limit (~3000 chars allows room for header and quote tags)
-    if (formattedText.length <= 3000) {
-      const fullMessage = `${header}<blockquote>${escapeHtml(formattedText)}</blockquote>\n\n⚡ <i>Synced to your Web History & Dashboard.</i>`
-      await sendTelegramResponse(params.chatId, fullMessage, inlineKeyboard, true, params.replyToMessageId)
-    } else {
-      // Long transcript: send clean paragraph preview in quote + full document attachment
-      const previewText = formattedText.slice(0, 2400)
-      const lastBreak = previewText.lastIndexOf('\n\n')
-      const cleanPreview = lastBreak > 1600 ? previewText.slice(0, lastBreak) : previewText
-      const messageWithPreview = `${header}<blockquote>${escapeHtml(cleanPreview)}...\n\n<i>[Full transcript continues in document attachment below ⬇️]</i></blockquote>\n\n⚡ <i>Synced to your Web History & Dashboard.</i>`
-      await sendTelegramResponse(params.chatId, messageWithPreview, inlineKeyboard, true, params.replyToMessageId)
-
-      const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
-      await sendTelegramDocument(
-        params.chatId,
-        docName,
-        formattedText,
-        `📄 <b>Full Transcript Attachment:</b> <code>${escapeHtml(docName)}</code> (${wordCount.toLocaleString()} words)`,
-        params.replyToMessageId
-      )
+    // 8. Deliver ONLY the clean transcript text replying directly to the user's audio/video file
+    const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
+    const delivered = await deliverCleanTelegramTranscript({
+      chatId: params.chatId,
+      formattedText,
+      docName,
+      replyToMessageId: params.replyToMessageId
+    })
+    if (delivered && params.batchJobId !== undefined) {
+      await markTelegramBatchJobCompleted(params.chatId, params.batchJobId)
     }
 
     return true
@@ -1838,6 +1952,7 @@ export async function handleTelegramYouTubeLink(params: {
   sender?: TelegramSenderInfo
   replyToMessageId?: number
   updateId?: number
+  batchJobId?: string | number
 }): Promise<boolean> {
   const { token } = getBotCredentials()
   if (!token) return false
@@ -1979,50 +2094,16 @@ export async function handleTelegramYouTubeLink(params: {
       await deleteTelegramMessage(params.chatId, loadingMsgId)
     }
 
-    // Deliver final transcript back to chat in clean readable quoted paragraphs
-    const mins = Math.floor(durationSeconds / 60)
-    const secs = Math.round(durationSeconds % 60)
-    const durationStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
-
-    const header = [
-      `✅ <b>TRANSCRIPTION COMPLETE</b>`,
-      `🎬 <b>Title:</b> <code>${escapeHtml(fileName)}</code>`,
-      `🌐 <b>Language:</b> <code>${escapeHtml(language)}</code>`,
-      `⏱ <b>Duration:</b> <code>${durationStr}</code> • <b>Words:</b> <code>${wordCount.toLocaleString()}</code>`,
-      `🤖 <b>Engine:</b> <code>${escapeHtml(model)}</code>`,
-      '',
-      '━━━━━━━━━━━━━━━━━━━━━',
-      ''
-    ].join('\n')
-
-    const inlineKeyboard: Array<Array<TelegramInlineKeyboardButton>> = [
-      [
-        ...(formattedText.length <= 256 ? [{ text: '📋 Copy Transcript', copy_text: { text: formattedText } }] : []),
-        { text: '🌐 View in Web History', url: 'https://ebook-transcript.vercel.app/history' }
-      ],
-      ...(isChatIdAdmin(params.chatId) ? [[{ text: '📊 Live Stats', callback_data: 'stats' }]] : [])
-    ]
-
-    // If text fits in Telegram's message limit (~3000 chars allows room for header and quote tags)
-    if (formattedText.length <= 3000) {
-      const fullMessage = `${header}<blockquote>${escapeHtml(formattedText)}</blockquote>\n\n⚡ <i>Synced to your Web History & Dashboard.</i>`
-      await sendTelegramResponse(params.chatId, fullMessage, inlineKeyboard, true, params.replyToMessageId)
-    } else {
-      // Long transcript: send clean paragraph preview in quote + full document attachment
-      const previewText = formattedText.slice(0, 2400)
-      const lastBreak = previewText.lastIndexOf('\n\n')
-      const cleanPreview = lastBreak > 1600 ? previewText.slice(0, lastBreak) : previewText
-      const messageWithPreview = `${header}<blockquote>${escapeHtml(cleanPreview)}...\n\n<i>[Full transcript continues in document attachment below ⬇️]</i></blockquote>\n\n⚡ <i>Synced to your Web History & Dashboard.</i>`
-      await sendTelegramResponse(params.chatId, messageWithPreview, inlineKeyboard, true, params.replyToMessageId)
-
-      const docName = `${fileName.replace(/[<>:"/\\|?*]/g, '').trim() || 'transcript'}_transcript.txt`
-      await sendTelegramDocument(
-        params.chatId,
-        docName,
-        formattedText,
-        `📄 <b>Full Transcript Attachment:</b> <code>${escapeHtml(docName)}</code> (${wordCount.toLocaleString()} words)`,
-        params.replyToMessageId
-      )
+    // Deliver ONLY the clean transcript text replying directly to the user's YouTube link
+    const docName = `${fileName.replace(/[<>:"/\\|?*]/g, '').trim() || 'transcript'}_transcript.txt`
+    const delivered = await deliverCleanTelegramTranscript({
+      chatId: params.chatId,
+      formattedText,
+      docName,
+      replyToMessageId: params.replyToMessageId
+    })
+    if (delivered && params.batchJobId !== undefined) {
+      await markTelegramBatchJobCompleted(params.chatId, params.batchJobId)
     }
 
     return true

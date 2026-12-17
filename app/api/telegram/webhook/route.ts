@@ -12,6 +12,8 @@ import {
   handleTelegramWebCommand,
   handleTelegramAudioUpload,
   handleTelegramYouTubeLink,
+  registerTelegramBatchJob,
+  finalizeTelegramBatchJob,
   sendTelegramDailyReport,
   sendTelegramResponse,
   sendTelegramMessage,
@@ -248,6 +250,8 @@ export async function POST(req: Request) {
     if (!claimInFlightMessage(incomingChatId, msg.message_id)) {
       return NextResponse.json({ ok: true, already_processing: true })
     }
+    const batchJobId = msg.message_id
+    await registerTelegramBatchJob(incomingChatId, batchJobId)
     after(async () => {
       try {
         await handleTelegramAudioUpload({
@@ -259,12 +263,14 @@ export async function POST(req: Request) {
           durationSeconds: msg.voice!.duration,
           sender,
           replyToMessageId: msg.message_id,
-          updateId: update.update_id
+          updateId: update.update_id,
+          batchJobId
         })
       } catch (err) {
         console.error('[Telegram Voice Handler Background Error]', err)
       } finally {
         releaseInFlightMessage(incomingChatId, msg.message_id)
+        await finalizeTelegramBatchJob(incomingChatId, batchJobId)
       }
     })
     return NextResponse.json({ ok: true, type: 'voice' })
@@ -275,6 +281,8 @@ export async function POST(req: Request) {
     if (!claimInFlightMessage(incomingChatId, msg.message_id)) {
       return NextResponse.json({ ok: true, already_processing: true })
     }
+    const batchJobId = msg.message_id
+    await registerTelegramBatchJob(incomingChatId, batchJobId)
     after(async () => {
       try {
         await handleTelegramAudioUpload({
@@ -286,12 +294,14 @@ export async function POST(req: Request) {
           durationSeconds: msg.audio!.duration,
           sender,
           replyToMessageId: msg.message_id,
-          updateId: update.update_id
+          updateId: update.update_id,
+          batchJobId
         })
       } catch (err) {
         console.error('[Telegram Audio Handler Background Error]', err)
       } finally {
         releaseInFlightMessage(incomingChatId, msg.message_id)
+        await finalizeTelegramBatchJob(incomingChatId, batchJobId)
       }
     })
     return NextResponse.json({ ok: true, type: 'audio' })
@@ -302,6 +312,8 @@ export async function POST(req: Request) {
     if (!claimInFlightMessage(incomingChatId, msg.message_id)) {
       return NextResponse.json({ ok: true, already_processing: true })
     }
+    const batchJobId = msg.message_id
+    await registerTelegramBatchJob(incomingChatId, batchJobId)
     after(async () => {
       try {
         await handleTelegramAudioUpload({
@@ -313,12 +325,14 @@ export async function POST(req: Request) {
           durationSeconds: msg.video!.duration,
           sender,
           replyToMessageId: msg.message_id,
-          updateId: update.update_id
+          updateId: update.update_id,
+          batchJobId
         })
       } catch (err) {
         console.error('[Telegram Video Handler Background Error]', err)
       } finally {
         releaseInFlightMessage(incomingChatId, msg.message_id)
+        await finalizeTelegramBatchJob(incomingChatId, batchJobId)
       }
     })
     return NextResponse.json({ ok: true, type: 'video' })
@@ -329,6 +343,8 @@ export async function POST(req: Request) {
     if (!claimInFlightMessage(incomingChatId, msg.message_id)) {
       return NextResponse.json({ ok: true, already_processing: true })
     }
+    const batchJobId = msg.message_id
+    await registerTelegramBatchJob(incomingChatId, batchJobId)
     after(async () => {
       try {
         await handleTelegramAudioUpload({
@@ -340,12 +356,14 @@ export async function POST(req: Request) {
           durationSeconds: msg.video_note!.duration,
           sender,
           replyToMessageId: msg.message_id,
-          updateId: update.update_id
+          updateId: update.update_id,
+          batchJobId
         })
       } catch (err) {
         console.error('[Telegram VideoNote Handler Background Error]', err)
       } finally {
         releaseInFlightMessage(incomingChatId, msg.message_id)
+        await finalizeTelegramBatchJob(incomingChatId, batchJobId)
       }
     })
     return NextResponse.json({ ok: true, type: 'video_note' })
@@ -364,6 +382,8 @@ export async function POST(req: Request) {
       if (!claimInFlightMessage(incomingChatId, msg.message_id)) {
         return NextResponse.json({ ok: true, already_processing: true })
       }
+      const batchJobId = msg.message_id
+      await registerTelegramBatchJob(incomingChatId, batchJobId)
       after(async () => {
         try {
           await handleTelegramAudioUpload({
@@ -374,12 +394,14 @@ export async function POST(req: Request) {
             fileSize: doc.file_size,
             sender,
             replyToMessageId: msg.message_id,
-            updateId: update.update_id
+            updateId: update.update_id,
+            batchJobId
           })
         } catch (err) {
           console.error('[Telegram Document Handler Background Error]', err)
         } finally {
           releaseInFlightMessage(incomingChatId, msg.message_id)
+          await finalizeTelegramBatchJob(incomingChatId, batchJobId)
         }
       })
       return NextResponse.json({ ok: true, type: 'document_media' })
@@ -410,6 +432,8 @@ export async function POST(req: Request) {
     if (replyMsgId && !claimInFlightMessage(incomingChatId, replyMsgId)) {
       return NextResponse.json({ ok: true, already_processing: true })
     }
+    const batchJobId = replyMsgId ?? update.update_id
+    await registerTelegramBatchJob(incomingChatId, batchJobId)
     after(async () => {
       try {
         await handleTelegramYouTubeLink({
@@ -417,12 +441,14 @@ export async function POST(req: Request) {
           url: ytMatch[1],
           sender,
           replyToMessageId: replyMsgId,
-          updateId: update.update_id
+          updateId: update.update_id,
+          batchJobId
         })
       } catch (err) {
         console.error('[Telegram YouTube Handler Background Error]', err)
       } finally {
         if (replyMsgId) releaseInFlightMessage(incomingChatId, replyMsgId)
+        await finalizeTelegramBatchJob(incomingChatId, batchJobId)
       }
     })
     return NextResponse.json({ ok: true, type: 'youtube_url' })
