@@ -79,6 +79,14 @@ export async function POST(req: Request) {
     : `${prodOrigin}/api/telegram/webhook`
 
 
+  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim().replace(/^["']|["']$/g, '')
+  if (process.env.NODE_ENV === 'production' && !webhookSecret) {
+    return NextResponse.json(
+      { error: 'TELEGRAM_WEBHOOK_SECRET must be configured before registering a production webhook.' },
+      { status: 503 }
+    )
+  }
+
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
       method: 'POST',
@@ -87,7 +95,7 @@ export async function POST(req: Request) {
         url: webhookUrl,
         allowed_updates: ['message', 'callback_query'],
         drop_pending_updates: false,
-        ...(process.env.TELEGRAM_WEBHOOK_SECRET ? { secret_token: process.env.TELEGRAM_WEBHOOK_SECRET } : {})
+        ...(webhookSecret ? { secret_token: webhookSecret } : {})
       })
     })
 

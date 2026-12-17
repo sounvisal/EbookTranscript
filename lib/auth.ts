@@ -70,7 +70,6 @@ if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
     GoogleProvider({
       clientId: process.env.GOOGLE_CLIENT_ID,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-      allowDangerousEmailAccountLinking: true,
     })
   )
 }
@@ -83,6 +82,18 @@ if (process.env.RESEND_API_KEY || (process.env.EMAIL_SERVER_HOST && process.env.
   providers.unshift(
     EmailProvider({
       from: process.env.EMAIL_FROM || 'Signal <onboarding@resend.dev>',
+      // Mitigates GHSA-7rqj-j65f-68wh (Unicode homoglyph @ bypass) and nodemailer addressparser issues:
+      // normalize NFKC before validating, reject non-ASCII/comments/angle-brackets/multi-address inputs.
+      normalizeIdentifier(identifier: string): string {
+        const normalized = identifier.normalize('NFKC').trim().toLowerCase()
+        if (
+          normalized.length > 254 ||
+          !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(normalized)
+        ) {
+          throw new Error('Invalid email address.')
+        }
+        return normalized
+      },
       sendVerificationRequest: async ({ identifier: email, url, provider }) => {
         // Cache the direct link only in local development for testing
         if (process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEV_MAGIC_LINK === 'true') {
@@ -167,6 +178,7 @@ export const authOptions: NextAuthOptions = {
   adapter: PrismaAdapter(prisma) as any,
   session: {
     strategy: "jwt",
+    maxAge: 7 * 24 * 60 * 60,
   },
   providers,
   pages: {
@@ -179,24 +191,57 @@ export const authOptions: NextAuthOptions = {
         token.id = user.id
         const isAdmin = isUserAdmin(user.email, (user as any).role)
         token.role = isAdmin ? 'admin' : ((user as any).role || 'user')
+        token.roleCheckedAt = Date.now()
+        token.revoked = false
         if (isAdmin && user.email) {
           prisma.user.updateMany({
             where: { email: user.email.toLowerCase(), role: { not: 'admin' } },
             data: { role: 'admin' }
           }).catch(() => {})
         }
-      } else {
-        // Keep token.role synchronized if user email is recognized as admin
-        if (token.email && isUserAdmin(token.email as string, token.role as string)) {
-          token.role = 'admin'
+      } else if (typeof token.id === 'string' && token.id.length > 0) {
+        // Revalidate admin privileges on every check and standard accounts every 60s
+        // so demoted or deleted users cannot retain stale JWT access.
+        const now = Date.now()
+        const lastChecked = typeof token.roleCheckedAt === 'number' ? token.roleCheckedAt : 0
+        const mustRevalidate = token.role === 'admin' || token.revoked === true || (now - lastChecked >= 60_000)
+        if (mustRevalidate) {
+          try {
+            const dbUser = await prisma.user.findUnique({
+              where: { id: token.id },
+              select: { id: true, email: true, role: true }
+            })
+            if (!dbUser) {
+              token.id = ''
+              token.email = null
+              token.role = 'revoked'
+              token.revoked = true
+            } else {
+              const isAdmin = isUserAdmin(dbUser.email, dbUser.role)
+              token.email = dbUser.email
+              token.role = isAdmin ? 'admin' : (dbUser.role || 'user')
+              token.revoked = false
+              token.roleCheckedAt = now
+            }
+          } catch (err) {
+            console.warn('[Auth] Failed to revalidate user session against database:', err)
+            // Fail closed for admin privileges if the database cannot be reached.
+            if (token.role === 'admin') {
+              token.role = 'user'
+            }
+          }
         }
       }
       return token
     },
     async session({ session, token }) {
+      if (token?.revoked || !token?.id) {
+        return { ...session, user: undefined as any }
+      }
       if (session && session.user && token) {
         session.user.id = token.id as string
-        session.user.role = (token.role as string) || (isUserAdmin(session.user.email) ? 'admin' : 'user')
+        session.user.email = (token.email as string) ?? session.user.email
+        session.user.role = (token.role as string) || 'user'
       }
       return session
     },

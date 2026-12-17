@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import { NextResponse, after } from 'next/server'
 import { handleTelegramOperations, isTelegramOperator } from '@/lib/telegramOperations'
 import {
@@ -137,12 +138,23 @@ export async function GET() {
   })
 }
 
+function secretsMatch(expected: string, received: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8')
+  const receivedBuf = Buffer.from(received, 'utf8')
+  return expectedBuf.length === receivedBuf.length && timingSafeEqual(expectedBuf, receivedBuf)
+}
+
 export async function POST(req: Request) {
-  // Security verification: If TELEGRAM_WEBHOOK_SECRET is configured and a secret token header is provided, verify it.
+  // Security verification: enforce x-telegram-bot-api-secret-token using constant-time comparison.
   const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim().replace(/^["']|["']$/g, '')
   const receivedSecret = req.headers.get('x-telegram-bot-api-secret-token')?.trim()
 
-  if (webhookSecret && receivedSecret && receivedSecret !== webhookSecret) {
+  if (!webhookSecret) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[Telegram Webhook] TELEGRAM_WEBHOOK_SECRET is not configured.')
+      return NextResponse.json({ ok: false, error: 'Webhook authentication is not configured.' }, { status: 503 })
+    }
+  } else if (!receivedSecret || !secretsMatch(webhookSecret, receivedSecret)) {
     return NextResponse.json({ ok: false, error: 'Unauthorized webhook request' }, { status: 401 })
   }
 

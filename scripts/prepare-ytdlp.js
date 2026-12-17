@@ -1,10 +1,29 @@
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { pipeline } = require('node:stream/promises')
 
+const YTDLP_VERSION = '2026.12.12'
+const YTDLP_SHA256 = {
+  'yt-dlp.exe': '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6',
+  'yt-dlp_linux': '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a'
+}
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
+
 async function prepare() {
   const isWin = process.platform === 'win32'
   const binaryName = isWin ? 'yt-dlp.exe' : 'yt-dlp'
+  const assetName = isWin ? 'yt-dlp.exe' : 'yt-dlp_linux'
+  const expectedSha256 = YTDLP_SHA256[assetName]
   const binDir = path.join(process.cwd(), 'node_modules', 'youtube-dl-exec', 'bin')
   const targetBinary = path.join(binDir, binaryName)
 
@@ -18,26 +37,35 @@ async function prepare() {
     return
   }
 
+  const tempBinary = `${targetBinary}.${process.pid}.${Date.now()}.tmp`
   try {
     fs.mkdirSync(binDir, { recursive: true })
-    const downloadUrl = isWin
-      ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-      : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux'
+    const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${assetName}`
 
-    console.log(`[prepare-ytdlp] Downloading ${binaryName} from ${downloadUrl}...`)
-    const res = await fetch(downloadUrl, { redirect: 'follow' })
+    console.log(`[prepare-ytdlp] Downloading ${binaryName} (${YTDLP_VERSION}) from ${downloadUrl}...`)
+    const res = await fetch(downloadUrl, { redirect: 'follow', signal: AbortSignal.timeout(60_000) })
     if (!res.ok || !res.body) {
       console.warn(`[prepare-ytdlp] Download failed with HTTP ${res.status}`)
       return
     }
 
-    const fileStream = fs.createWriteStream(targetBinary, { mode: 0o755 })
+    const fileStream = fs.createWriteStream(tempBinary, { mode: 0o600 })
     await pipeline(res.body, fileStream)
-    if (!isWin) {
-      fs.chmodSync(targetBinary, 0o755)
+
+    const actualSha256 = await sha256File(tempBinary)
+    if (actualSha256 !== expectedSha256) {
+      fs.rmSync(tempBinary, { force: true })
+      console.error(`[prepare-ytdlp] Checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}`)
+      return
     }
-    console.log(`[prepare-ytdlp] Successfully installed ${binaryName} at ${targetBinary}`)
+
+    if (!isWin) {
+      fs.chmodSync(tempBinary, 0o755)
+    }
+    fs.renameSync(tempBinary, targetBinary)
+    console.log(`[prepare-ytdlp] Verified and installed ${binaryName} (${YTDLP_VERSION}) at ${targetBinary}`)
   } catch (err) {
+    try { fs.rmSync(tempBinary, { force: true }) } catch {}
     console.warn(`[prepare-ytdlp] Non-fatal error preparing yt-dlp:`, err.message || err)
   }
 }

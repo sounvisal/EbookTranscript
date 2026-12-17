@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { sendTelegramDailyReport } from '@/lib/telegram'
 
@@ -11,37 +12,31 @@ export async function POST(req: Request) {
   return handleDailyReport(req)
 }
 
-const DEFAULT_CRON_SECRET = 'signal-cron-daily-report-secure-key'
+function secretsMatch(expected: string, received: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8')
+  const receivedBuf = Buffer.from(received, 'utf8')
+  return expectedBuf.length === receivedBuf.length && timingSafeEqual(expectedBuf, receivedBuf)
+}
 
 function isAuthorizedCron(req: Request): boolean {
   if (process.env.NODE_ENV === 'development') {
     return true
   }
 
-  // Support native Vercel Cron invocation (automatically set by Vercel infrastructure)
-  if (req.headers.get('x-vercel-cron') === '1' || req.headers.get('user-agent')?.includes('vercel-cron')) {
-    return true
-  }
-
   const configuredSecret = process.env.CRON_SECRET?.trim().replace(/^["']|["']$/g, '')
-  const validSecrets = new Set(
-    [configuredSecret, DEFAULT_CRON_SECRET]
-      .filter((s): s is string => Boolean(s && s.length > 0))
-  )
+  if (!configuredSecret) {
+    console.error('[Cron Daily Report] CRON_SECRET is not configured.')
+    return false
+  }
 
+  // Require Bearer token in Authorization header (Vercel Cron sends this automatically when CRON_SECRET is set).
   const authHeader = req.headers.get('authorization')?.trim()
-  const bearerToken = authHeader?.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim()
-  if (bearerToken && validSecrets.has(bearerToken)) {
-    return true
+  if (!authHeader || !/^Bearer\s+/i.test(authHeader)) {
+    return false
   }
 
-  const url = new URL(req.url)
-  const querySecret = (url.searchParams.get('key') || url.searchParams.get('secret'))?.trim().replace(/^["']|["']$/g, '')
-  if (querySecret && validSecrets.has(querySecret)) {
-    return true
-  }
-
-  return false
+  const bearerToken = authHeader.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim()
+  return Boolean(bearerToken) && secretsMatch(configuredSecret, bearerToken)
 }
 
 async function handleDailyReport(req: Request) {

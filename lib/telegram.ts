@@ -127,7 +127,7 @@ export async function sendTelegramErrorAlert(params: TelegramAlertParams): Promi
   const filename = (params.metadata?.filename as string) || params.fileFormat
   const fileSize = (params.metadata?.fileSizeBytes as string)
   if (filename && filename !== 'media' && filename !== 'unknown') {
-    lines.push(`📁 <b>File:</b> <code>${escapeHtml(filename)}${fileSize ? ` (${fileSize})` : ''}</code>`)
+    lines.push(`📁 <b>File:</b> <code>${escapeHtml(filename)}${fileSize ? ` (${escapeHtml(String(fileSize))})` : ''}</code>`)
   }
 
   const inputType = params.metadata?.inputType as string

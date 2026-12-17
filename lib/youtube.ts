@@ -1,7 +1,9 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
 import youtubedl from 'youtube-dl-exec'
 import ytdl from '@distube/ytdl-core'
 import fs from 'node:fs/promises'
-import { existsSync, chmodSync, copyFileSync, createWriteStream } from 'node:fs'
+import { existsSync, chmodSync, copyFileSync, createReadStream, createWriteStream, renameSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { Readable } from 'node:stream'
@@ -43,6 +45,72 @@ function sanitizeBaseTitle(title: string, fallback = 'youtube-media'): string {
     .trim()
 
   return sanitized || fallback
+}
+
+const YTDLP_VERSION = '2026.12.12'
+const YTDLP_LINUX_SHA256 = '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a'
+const ALLOWED_MEDIA_HEADER_NAMES = new Set(['user-agent', 'accept', 'accept-language', 'referer', 'origin', 'range'])
+
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
+
+function isSafeYouTubeMediaUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 4096) return false
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password) return false
+    const host = parsed.hostname.toLowerCase()
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || isIP(host)) {
+      return false
+    }
+    return (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtu.be' ||
+      host.endsWith('.googlevideo.com') ||
+      host.endsWith('.ytimg.com') ||
+      host.endsWith('.googleusercontent.com')
+    )
+  } catch {
+    return false
+  }
+}
+
+async function fetchSafeYouTubeUrl(
+  initialUrl: string,
+  headers: Record<string, string>,
+  timeoutMs = 30_000,
+  maxRedirects = 5
+): Promise<Response> {
+  let currentUrl = initialUrl
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (!isSafeYouTubeMediaUrl(currentUrl)) {
+      throw new Error('Blocked unsafe remote media URL.')
+    }
+    const response = await fetch(currentUrl, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (!location || hop === maxRedirects) {
+        throw new Error(`Invalid or excessive redirect while fetching remote media (HTTP ${response.status}).`)
+      }
+      currentUrl = new URL(location, currentUrl).toString()
+      continue
+    }
+    return response
+  }
+  throw new Error('Too many redirects while fetching remote media.')
 }
 
 /**
@@ -92,21 +160,29 @@ async function ensureBinaryPath(): Promise<string> {
     }
   }
 
-  // Standalone fallback download on Linux/serverless when binary is not in bundle
+  // Standalone fallback download on Linux/serverless when binary is not in bundle (pinned & SHA-256 verified)
   if (!isWin) {
-    const downloadUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux'
-    console.log(`[YouTube Extractor] Downloading standalone Linux binary from ${downloadUrl} to ${targetPath}...`)
+    const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux`
+    const tempPath = `${targetPath}.${randomUUID()}.tmp`
+    console.log(`[YouTube Extractor] Downloading standalone Linux binary (${YTDLP_VERSION}) to ${targetPath}...`)
     try {
-      const res = await fetch(downloadUrl, { redirect: 'follow' })
+      const res = await fetch(downloadUrl, { redirect: 'follow', signal: AbortSignal.timeout(60_000) })
       if (!res.ok || !res.body) {
         throw new Error(`Failed to download yt-dlp binary: HTTP ${res.status}`)
       }
-      const fileStream = createWriteStream(targetPath, { mode: 0o755 })
+      const fileStream = createWriteStream(tempPath, { mode: 0o600 })
       await pipeline(res.body as any, fileStream)
-      chmodSync(targetPath, 0o755)
-      console.log(`[YouTube Extractor] Standalone binary installed successfully at ${targetPath}`)
+      const actualSha256 = await sha256File(tempPath)
+      if (actualSha256 !== YTDLP_LINUX_SHA256) {
+        rmSync(tempPath, { force: true })
+        throw new Error(`yt-dlp binary checksum mismatch (expected ${YTDLP_LINUX_SHA256}, got ${actualSha256})`)
+      }
+      chmodSync(tempPath, 0o755)
+      renameSync(tempPath, targetPath)
+      console.log(`[YouTube Extractor] Verified standalone binary installed at ${targetPath}`)
       return targetPath
     } catch (dlErr) {
+      try { rmSync(tempPath, { force: true }) } catch {}
       console.error('[YouTube Extractor] Standalone binary download failed:', dlErr)
     }
   }
@@ -136,12 +212,20 @@ async function fetchBufferWithinLimit(
   maxBytes: number,
   customHeaders?: Record<string, string>
 ): Promise<{ buffer: Buffer; contentType: string }> {
+  const filteredHeaders: Record<string, string> = {}
+  if (customHeaders) {
+    for (const [k, v] of Object.entries(customHeaders)) {
+      if (ALLOWED_MEDIA_HEADER_NAMES.has(k.toLowerCase()) && typeof v === 'string' && !/[\r\n]/.test(v)) {
+        filteredHeaders[k] = v
+      }
+    }
+  }
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    ...(customHeaders || {})
+    ...filteredHeaders
   }
 
-  const response = await fetch(url, { headers })
+  const response = await fetchSafeYouTubeUrl(url, headers, 120_000)
 
   if (!response.ok) {
     throw new Error(`Stream download failed with status ${response.status}.`)
@@ -246,7 +330,6 @@ async function extractWithYtDlp(urlValue: string, maxBytes: number): Promise<Ext
 
       const dlpOptions: any = {
         dumpSingleJson: true,
-        noCheckCertificates: true,
         noWarnings: true,
         noPlaylist: true,
         geoBypass: true,
@@ -310,7 +393,6 @@ async function extractWithYtDlp(urlValue: string, maxBytes: number): Promise<Ext
         const downloadOptions: any = {
           format: '140/18/ba/b/best',
           output: outputTemplate,
-          noCheckCertificates: true,
           noWarnings: true,
           noPlaylist: true,
           geoBypass: true,
@@ -361,13 +443,14 @@ async function extractWithYtDlp(urlValue: string, maxBytes: number): Promise<Ext
 }
 
 export function isValidYouTubeUrl(urlStr: string): boolean {
-  if (typeof urlStr !== 'string' || !urlStr.trim()) return false
+  if (typeof urlStr !== 'string' || !urlStr.trim() || urlStr.length > 2048) return false
   const trimmed = urlStr.trim()
-  if (trimmed.startsWith('-')) return false // Prevent CLI option injection
+  if (trimmed.startsWith('-') || /[\u0000-\u001F\s]/.test(trimmed)) return false // Prevent CLI option/control injection
 
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    if (parsed.username || parsed.password) return false
     const host = parsed.hostname.toLowerCase()
     return (
       host === 'youtube.com' ||
@@ -406,7 +489,6 @@ export async function extractYouTubeTranscript(
       console.log(`[YouTube Subtitles] Probing caption tracks using ${clientCombo}...`)
       const options: any = {
         dumpSingleJson: true,
-        noCheckCertificates: true,
         noWarnings: true,
         noPlaylist: true,
         geoBypass: true,
@@ -470,12 +552,10 @@ export async function extractYouTubeTranscript(
       }
 
       console.log(`[YouTube Subtitles] Fetching timedtext (${selected.lang})...`)
-      const captionRes = await fetch(fetchUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-      })
+      const captionRes = await fetchSafeYouTubeUrl(fetchUrl, {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+      }, 20_000)
 
       if (!captionRes.ok) {
         console.warn(`[YouTube Subtitles] Failed to fetch timedtext: HTTP ${captionRes.status}`)

@@ -27,18 +27,18 @@ jobs:
           echo "Triggering 6:10 PM Daily Report endpoint..."
           CRON_KEY="${{ secrets.CRON_SECRET }}"
           if [ -z "$CRON_KEY" ]; then
-            CRON_KEY="signal-cron-daily-report-secure-key"
+            echo "❌ CRON_SECRET repository secret is not configured."
+            exit 1
           fi
 
-          QUERY="key=$CRON_KEY"
+          QUERY=""
           if [ "${{ inputs.force }}" = "true" ]; then
-            QUERY="key=$CRON_KEY&force=true"
+            QUERY="?force=true"
           fi
 
           RESPONSE_FILE=$(mktemp)
-          HTTP_STATUS=$(curl -s -o "$RESPONSE_FILE" -w "%{http_code}" -X POST "https://ebook-transcript.vercel.app/api/cron/daily-report?$QUERY" \
+          HTTP_STATUS=$(curl -s -o "$RESPONSE_FILE" -w "%{http_code}" -X POST "https://ebook-transcript.vercel.app/api/cron/daily-report$QUERY" \
             -H "Authorization: Bearer $CRON_KEY" \
-            -H "x-signal-cron: daily-digest" \
             -H "Content-Type: application/json")
 
           echo "HTTP Response Status: $HTTP_STATUS"
