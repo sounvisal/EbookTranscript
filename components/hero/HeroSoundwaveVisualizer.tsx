@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { motion } from 'framer-motion'
 import { Play, Pause, Sparkles, Volume2, VolumeX, ArrowRight, Users, Globe2 } from 'lucide-react'
+import { useTranscriptStore } from '@/store/transcriptStore'
 
 interface WordTiming {
   word: string
@@ -220,7 +221,7 @@ export default function HeroSoundwaveVisualizer() {
                     isActive
                       ? 'bg-blue-600 text-white font-bold scale-105 shadow-md ring-2 ring-blue-400'
                       : 'text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
-                  } ${item.isKhmer ? 'font-sans text-base sm:text-lg' : ''}`}
+                  } ${item.isKhmer ? 'font-khmer text-base sm:text-lg leading-loose' : ''}`}
                 >
                   {item.word}
                   {isActive && (
@@ -276,6 +277,10 @@ export default function HeroSoundwaveVisualizer() {
         {/* Link to Dedicated Studio */}
         <Link
           href="/transcribe"
+          onClick={() => {
+            const { status, resetAll } = useTranscriptStore.getState()
+            if (status === 'complete' || status === 'error') resetAll()
+          }}
           className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-2xl bg-slate-100 dark:bg-slate-800/90 hover:bg-slate-200 dark:hover:bg-slate-700/90 px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all active:scale-95 cursor-pointer"
         >
           <span>Open Full Studio</span>

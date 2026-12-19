@@ -1,9 +1,13 @@
 'use client'
 
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { useSession } from 'next-auth/react'
+import { useDropzone, type FileRejection } from 'react-dropzone'
 import HeroSoundwaveVisualizer from '@/components/hero/HeroSoundwaveVisualizer'
 import { useTranscriptStore } from '@/store/transcriptStore'
+import { formatUploadLimit, MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
 import { motion } from 'framer-motion'
 import {
   Sparkles,
@@ -15,7 +19,6 @@ import {
   Cpu,
   FileAudio,
   Users,
-  FileText,
   CheckCircle2,
   ChevronDown,
   Radio,
@@ -25,19 +28,99 @@ import {
   Lock,
   Headphones,
   Sliders,
-  Check
+  Check,
+  Upload,
+  History,
+  AlertCircle,
+  Clock,
+  Layers
 } from 'lucide-react'
 
+type PublicStats = {
+  live: boolean
+  transcriptCount: number
+  audioHours: number
+  successRate: number | null
+  maxUploadMb: number
+  dailyFreeQuotaMinutes: number
+}
+
+function resetStudioIfFinished() {
+  const { status, resetAll } = useTranscriptStore.getState()
+  if (status === 'complete' || status === 'error') {
+    resetAll()
+  }
+}
+
 export default function Home() {
+  const router = useRouter()
+  const { data: session } = useSession()
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0)
+  const [dropError, setDropError] = useState<string | null>(null)
+  const [publicStats, setPublicStats] = useState<PublicStats | null>(null)
+
+  useEffect(() => {
+    let active = true
+    fetch('/api/public-stats')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: PublicStats | null) => {
+        if (active && data) setPublicStats(data)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const onQuickDrop = useCallback(
+    (acceptedFiles: File[]) => {
+      const dropped = acceptedFiles[0]
+      if (!dropped) return
+      setDropError(null)
+      const store = useTranscriptStore.getState()
+      store.resetAll()
+      store.setInputMode('upload')
+      store.setFile(dropped)
+      router.push('/transcribe')
+    },
+    [router]
+  )
+
+  const onQuickDropRejected = useCallback((rejections: FileRejection[]) => {
+    const first = rejections[0]
+    if (!first) return
+    const limitLabel = formatUploadLimit(MAX_MEDIA_UPLOAD_MB)
+    if (first.errors.some((e) => e.code === 'file-too-large')) {
+      setDropError(`"${first.file.name}" exceeds the ${limitLabel} file size limit.`)
+    } else if (first.errors.some((e) => e.code === 'file-invalid-type')) {
+      setDropError(`"${first.file.name}" is not a supported audio or video format.`)
+    } else {
+      setDropError(first.errors[0]?.message || 'Could not accept that file.')
+    }
+  }, [])
+
+  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+    onDrop: onQuickDrop,
+    onDropRejected: onQuickDropRejected,
+    multiple: false,
+    accept: {
+      'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
+      'video/*': ['.mp4', '.webm', '.mov', '.m4v', '.avi', '.mkv']
+    },
+    maxSize: MAX_MEDIA_UPLOAD_BYTES
+  })
 
   const toggleFaq = (idx: number) => {
     setOpenFaqIdx(openFaqIdx === idx ? null : idx)
   }
 
+  const maxUploadLabel = formatUploadLimit(publicStats?.maxUploadMb || MAX_MEDIA_UPLOAD_MB)
+  const dailyQuotaMins = publicStats?.dailyFreeQuotaMinutes || 60
+  const hasLiveVolume = Boolean(publicStats?.live && publicStats.transcriptCount >= 10)
+
   return (
-    <div className="mx-auto w-full max-w-5xl px-4 pb-24 pt-10 sm:px-6 sm:pt-14 space-y-16 sm:space-y-20">
-      {/* Hero Header with Apple HIG Aesthetic */}
+    <div className="mx-auto w-full max-w-5xl px-4 pb-24 pt-10 sm:px-6 sm:pt-14 space-y-14 sm:space-y-20">
+      {/* Hero Header */}
       <header className="mx-auto max-w-3xl text-center">
         <motion.div
           initial={{ opacity: 0, y: -8 }}
@@ -45,7 +128,7 @@ export default function Home() {
           className="mb-4 inline-flex items-center gap-2 rounded-full border border-blue-200/80 bg-white/80 dark:border-blue-900/60 dark:bg-blue-950/40 px-3.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 shadow-xs backdrop-blur-md"
         >
           <Sparkles className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-          <span>Next-Gen Audio & Video Intelligence</span>
+          <span>Khmer &amp; Multilingual Audio Intelligence</span>
         </motion.div>
 
         <motion.h1
@@ -66,11 +149,11 @@ export default function Home() {
           transition={{ delay: 0.1 }}
           className="mt-5 text-base sm:text-lg leading-relaxed text-slate-600 dark:text-slate-300 max-w-2xl mx-auto"
         >
-          Multilingual transcription & subtitle generator engineered for Khmer, English & 50+ languages.
-          Automatic language detection, speaker diarization, and synced exports.
+          Fast transcription &amp; subtitle studio engineered for Khmer, English, and bilingual audio.
+          Automatic language detection, speaker labels, inline editing, and synced exports.
         </motion.p>
 
-        {/* Primary CTA Buttons */}
+        {/* Signed-in Aware Primary CTA Buttons */}
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
@@ -79,73 +162,90 @@ export default function Home() {
         >
           <Link
             href="/transcribe"
-            onClick={() => {
-              const { status, resetAll } = useTranscriptStore.getState()
-              if (status === 'complete' || status === 'error') resetAll()
-            }}
+            onClick={resetStudioIfFinished}
             className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 px-6 py-3.5 text-sm font-bold text-white shadow-lg hover:from-blue-700 hover:to-indigo-700 transition-all active:scale-95 cursor-pointer"
           >
             <Sparkles className="h-4 w-4" />
-            Start Transcribing Free
+            {session ? 'Open Transcription Studio' : 'Start Transcribing Free'}
             <ArrowRight className="h-4 w-4" />
           </Link>
 
-          <Link
-            href="/transcribe?demo=1"
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-5 py-3.5 text-sm font-semibold text-slate-800 dark:text-slate-200 shadow-xs hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-all active:scale-95 cursor-pointer"
+          {session ? (
+            <Link
+              href="/history"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-5 py-3.5 text-sm font-semibold text-slate-800 dark:text-slate-200 shadow-xs hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-all active:scale-95 cursor-pointer"
+            >
+              <History className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              Open My History
+            </Link>
+          ) : (
+            <Link
+              href="/transcribe?demo=1"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-5 py-3.5 text-sm font-semibold text-slate-800 dark:text-slate-200 shadow-xs hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-all active:scale-95 cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5 fill-current text-blue-600 dark:text-blue-400" />
+              Try 15s Bilingual Sample
+            </Link>
+          )}
+        </motion.div>
+
+        {/* Quick Drop-to-Transcribe Strip */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.2 }}
+          className="mt-6 mx-auto max-w-xl"
+        >
+          <div
+            {...getRootProps()}
+            className={`group flex items-center justify-center gap-3 rounded-2xl border border-dashed px-4 py-3 text-xs sm:text-sm transition-all cursor-pointer ${
+              isDragActive
+                ? 'border-blue-500 bg-blue-50/80 dark:bg-blue-950/40 scale-[1.01]'
+                : 'border-slate-300/90 dark:border-slate-700/80 bg-white/75 dark:bg-slate-900/60 hover:border-blue-500/70 hover:bg-blue-50/30 dark:hover:bg-blue-950/20'
+            }`}
           >
-            <Play className="h-3.5 w-3.5 fill-current text-blue-600 dark:text-blue-400" />
-            Try 15s Bilingual Sample
-          </Link>
+            <input {...getInputProps()} />
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-400">
+              <Upload className="h-4 w-4" />
+            </span>
+            <span className="text-left text-slate-600 dark:text-slate-300">
+              {isDragActive ? (
+                <strong className="text-blue-600 dark:text-blue-400">Drop file to open directly in Studio…</strong>
+              ) : (
+                <>
+                  <strong className="text-slate-900 dark:text-white">Quick upload:</strong> drop an MP3, WAV, M4A, or MP4 (up to {maxUploadLabel}) or{' '}
+                  <span className="font-semibold text-blue-600 dark:text-blue-400 group-hover:underline">browse</span>
+                </>
+              )}
+            </span>
+          </div>
+          {dropError && (
+            <p role="alert" className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{dropError}</span>
+            </p>
+          )}
         </motion.div>
 
         {/* Feature Badges */}
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.2 }}
-          className="mt-6 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs font-medium text-slate-600 dark:text-slate-300"
+          transition={{ delay: 0.25 }}
+          className="mt-5 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs font-medium text-slate-600 dark:text-slate-300"
         >
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
-            <Globe2 className="h-3.5 w-3.5 text-blue-500" /> Khmer & English Native
+            <Globe2 className="h-3.5 w-3.5 text-blue-500" /> Khmer &amp; English Native
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
-            <Zap className="h-3.5 w-3.5 text-amber-500" /> Up to 2GB Direct Upload
+            <Zap className="h-3.5 w-3.5 text-amber-500" /> Up to {maxUploadLabel} Direct Upload
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> Cookieless & Private
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> Tracker-Free &amp; Private
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
             <Bot className="h-3.5 w-3.5 text-indigo-500" /> Telegram Companion
           </span>
-        </motion.div>
-
-        {/* Quick Jump Links */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.25 }}
-          className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-xs font-medium text-slate-500 dark:text-slate-400"
-        >
-          <a href="#welcome-guide" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-            Quick Guide ↓
-          </a>
-          <span>·</span>
-          <a href="#how-it-works" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-            How It Works ↓
-          </a>
-          <span>·</span>
-          <a href="#features" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-            Key Features ↓
-          </a>
-          <span>·</span>
-          <a href="#telegram-bot" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-            Telegram Bot ↓
-          </a>
-          <span>·</span>
-          <a href="#faq" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-            FAQ ↓
-          </a>
         </motion.div>
       </header>
 
@@ -154,158 +254,55 @@ export default function Home() {
         <HeroSoundwaveVisualizer />
       </section>
 
-      {/* Inline Welcome & Quick Guide Section (No Popups!) */}
-      <section id="welcome-guide" className="scroll-mt-20 content-visibility-auto">
-        <div className="text-center max-w-xl mx-auto mb-10">
-          <span className="rounded-full bg-blue-100 dark:bg-blue-950/60 px-3 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 ring-1 ring-blue-500/20">
-            Welcome to Signal AI
-          </span>
-          <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
-            Everything you need to turn speech into verbatim text
-          </h2>
-          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-            Three core superpowers engineered for Cambodian creators, journalists, and teams.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {/* Card 1: Khmer Precision */}
-          <div className="apple-glass rounded-3xl p-6 relative flex flex-col justify-between group hover:border-blue-500/30 transition-all">
-            <div>
-              <div className="flex items-center justify-between mb-4">
-                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 font-bold text-sm">
-                  ខ្មែរ
-                </span>
-                <span className="rounded-full bg-blue-50 dark:bg-blue-950/60 px-2.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
-                  Unicode 15.0
-                </span>
-              </div>
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Khmer & English Dual Engine
-              </h3>
-              <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Tuned specifically for subscript consonants (ជើងអក្សរ), tone rules, and mixed Khmer-English colloquialisms without phonetic corruption.
-              </p>
+      {/* Real Platform Metrics & Capacity Bar */}
+      <section aria-label="Platform metrics" className="space-y-3 content-visibility-auto">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
+          <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
+            <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white tabular-nums">
+              {hasLiveVolume ? `${publicStats!.transcriptCount.toLocaleString()}` : '6 Formats'}
             </div>
-            <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
-              <div className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 text-blue-500" /> Zero missing subscript letters
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 text-blue-500" /> Color-coded speaker diarization
-              </div>
+            <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              {hasLiveVolume ? 'Transcripts Completed' : 'Ready-to-Use Exports'}
+            </div>
+            <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="h-3 w-3" /> {hasLiveVolume ? 'Live DB Counter' : 'TXT · MD · SRT · VTT · JSON'}
             </div>
           </div>
 
-          {/* Card 2: Free Guest Tier */}
-          <div className="apple-glass rounded-3xl p-6 relative flex flex-col justify-between group hover:border-emerald-500/30 transition-all">
-            <div>
-              <div className="flex items-center justify-between mb-4">
-                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
-                  3x
-                </span>
-                <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  Zero Sign-In
-                </span>
-              </div>
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Free Guest Tier
-              </h3>
-              <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Transcribe up to 3 files completely free with no password or credit card required. Or jump directly into our 15-second bilingual sample demo.
-              </p>
+          <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
+            <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white tabular-nums">
+              {hasLiveVolume ? `${publicStats!.audioHours.toLocaleString()}h+` : '50+'}
             </div>
-            <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800">
-              <Link
-                href="/transcribe?demo=1"
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2 text-xs font-bold text-white shadow-xs transition-all active:scale-95 cursor-pointer"
-              >
-                <Play className="h-3 w-3 fill-white" />
-                Try Interactive Demo Sample
-              </Link>
+            <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              {hasLiveVolume ? 'Audio Hours Processed' : 'Supported Languages'}
+            </div>
+            <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+              <Clock className="h-3 w-3" /> Khmer &amp; Bilingual Focus
             </div>
           </div>
 
-          {/* Card 3: Telegram Companion */}
-          <div className="apple-glass rounded-3xl p-6 relative flex flex-col justify-between group hover:border-indigo-500/30 transition-all">
-            <div>
-              <div className="flex items-center justify-between mb-4">
-                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 font-bold text-sm">
-                  <Bot className="h-5 w-5" />
-                </span>
-                <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
-                  Mobile Companion
-                </span>
-              </div>
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Telegram Voice Transcriber
-              </h3>
-              <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Forward any voice note, audio track, or video clip to @transcript_signal_bot and receive clean, copy-ready transcripts synced straight to your Web History.
-              </p>
+          <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
+            <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white tabular-nums">
+              {hasLiveVolume && publicStats?.successRate !== null ? `${publicStats!.successRate}%` : '30 Files'}
             </div>
-            <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800">
-              <a
-                href="https://t.me/transcript_signal_bot"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 text-white dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 py-2 text-xs font-bold transition-all cursor-pointer"
-              >
-                <Bot className="h-3.5 w-3.5 text-blue-400" />
-                Open @transcript_signal_bot
-              </a>
+            <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              {hasLiveVolume && publicStats?.successRate !== null ? 'Recorded Success Rate' : 'Parallel Batch Queue'}
+            </div>
+            <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+              <Radio className="h-3 w-3" /> Multi-Key Auto Failover
             </div>
           </div>
-        </div>
-      </section>
 
-      {/* Live Telemetry & Trust Metrics Bar */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 content-visibility-auto">
-        <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
-          <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white">
-            500K+
-          </div>
-          <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Words Transcribed
-          </div>
-          <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-            <CheckCircle2 className="h-3 w-3" /> High Verbatim Precision
-          </div>
-        </div>
-
-        <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
-          <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white">
-            99.8%
-          </div>
-          <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Khmer Unicode Accuracy
-          </div>
-          <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400">
-            <Sparkles className="h-3 w-3" /> Dialect Code-Switching
-          </div>
-        </div>
-
-        <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
-          <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white">
-            &lt; 1.2s
-          </div>
-          <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Fleet Latency
-          </div>
-          <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
-            <Radio className="h-3 w-3" /> Self-Healing Routing
-          </div>
-        </div>
-
-        <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
-          <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white">
-            2.0 GB
-          </div>
-          <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Max Upload Capacity
-          </div>
-          <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-purple-600 dark:text-purple-400">
-            <Zap className="h-3 w-3" /> 3+ Hour Long-Form
+          <div className="apple-glass rounded-2xl p-4 sm:p-5 text-center transition-all hover:scale-[1.02]">
+            <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white tabular-nums">
+              {maxUploadLabel}
+            </div>
+            <div className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Max Upload Capacity
+            </div>
+            <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-purple-600 dark:text-purple-400">
+              <Zap className="h-3 w-3" /> Direct Browser Upload
+            </div>
           </div>
         </div>
       </section>
@@ -338,12 +335,16 @@ export default function Home() {
                 Drop Single or Batch Media
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Upload MP3, WAV, MP4, M4A, MOV, or MKV files up to 2 GB — one clip at a time or in parallel batch queues with custom vocabulary hints.
+                Upload MP3, WAV, MP4, M4A, MOV, or MKV files up to {maxUploadLabel} — one clip at a time or in parallel batch queues with custom vocabulary hints.
               </p>
             </div>
             <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
               <span>All major codecs supported</span>
-              <Link href="/transcribe" className="text-blue-600 dark:text-blue-400 font-semibold hover:underline">
+              <Link
+                href="/transcribe"
+                onClick={resetStudioIfFinished}
+                className="text-blue-600 dark:text-blue-400 font-semibold hover:underline"
+              >
                 Open Studio →
               </Link>
             </div>
@@ -359,14 +360,14 @@ export default function Home() {
                 <Cpu className="h-5 w-5 text-slate-400 group-hover:text-indigo-500 transition-colors" />
               </div>
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Multi-Pass AI Processing
+                Audio Extraction &amp; AI Decoding
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Audio is normalized to 16kHz mono, separated from background noise, and processed with automatic speaker identification & Khmer tone alignment.
+                Video tracks are automatically stripped into compact speech audio and routed across a multi-key Gemini AI fleet with Khmer spacing normalization and speaker labels.
               </p>
             </div>
             <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800 flex items-center text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              <span>Gemini 2.5 self-healing fleet</span>
+              <span>Gemini AI self-healing fleet</span>
             </div>
           </div>
 
@@ -380,14 +381,14 @@ export default function Home() {
                 <Download className="h-5 w-5 text-slate-400 group-hover:text-emerald-500 transition-colors" />
               </div>
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Review & Export Subtitles
+                Review, Edit &amp; Export
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Listen with synchronized audio scrubbing, edit text inline, and download formatted .SRT, .VTT, .TXT or sync automatically to Cloud History.
+                Listen with synced audio scrubbing, fix words inline with Find &amp; Replace, and export .TXT, .MD, .SRT, .VTT, or .JSON — all saved in Cloud History.
               </p>
             </div>
             <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800 flex items-center text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              <span>Clickable timestamps & SRT generator</span>
+              <span>6 export formats + Cloud History</span>
             </div>
           </div>
         </div>
@@ -400,44 +401,44 @@ export default function Home() {
             Engineered for Precision
           </span>
           <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
-            Advanced intelligence built into every transcribe
+            Built for real Khmer &amp; bilingual media
           </h2>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-            Cutting-edge speech algorithms tuned for real-world acoustics and multilingual conversations.
+            Practical tools designed around how creators and teams actually transcribe, edit, and export audio.
           </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          {/* Bento Item 1: Bilingual Engine (Col span 2) */}
+          {/* Bento Item 1: Bilingual Engine */}
           <div className="apple-glass rounded-3xl p-7 md:col-span-2 relative overflow-hidden flex flex-col justify-between group">
             <div className="relative z-10">
               <div className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 dark:bg-blue-950/60 px-3 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 ring-1 ring-blue-500/20 mb-3">
                 <Globe2 className="h-3.5 w-3.5" />
-                Khmer Unicode 15.0 + Code-Switching
+                Khmer Script + Code-Switching
               </div>
               <h3 className="text-xl sm:text-2xl font-bold text-slate-950 dark:text-white">
-                Bilingual Khmer & English Recognition
+                Bilingual Khmer &amp; English Recognition
               </h3>
               <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed">
-                Specially tuned to recognize mixed Khmer-English colloquial speech, complex subscript consonants (ជើងអក្សរ), and modern conversational loanwords without phonetic corruption or missing characters.
+                Tuned for natural Khmer script (អក្សរខ្មែរ), subscript consonants (ជើងអក្សរ), phrase-level spacing, and mixed Khmer-English speech — plus custom vocabulary hints for names and niche terms.
               </p>
 
               {/* Sample Visual Snippet */}
-              <div className="mt-5 rounded-2xl bg-white/70 dark:bg-slate-900/70 p-4 ring-1 ring-slate-200/80 dark:ring-slate-800 backdrop-blur-xs font-mono text-xs text-slate-800 dark:text-slate-200 space-y-1.5">
-                <div className="flex items-center gap-2 text-slate-400 text-[11px]">
+              <div className="mt-5 rounded-2xl bg-white/70 dark:bg-slate-900/70 p-4 ring-1 ring-slate-200/80 dark:ring-slate-800 backdrop-blur-xs text-xs text-slate-800 dark:text-slate-200 space-y-1.5">
+                <div className="flex items-center gap-2 text-slate-400 text-[11px] font-mono">
                   <span className="text-emerald-500 font-semibold">[00:03.20]</span> Speaker 1:
                 </div>
-                <div className="text-slate-900 dark:text-slate-100 font-sans">
-                  « សួស្តីបងប្អូនទាំងអស់គ្នា! ថ្ងៃនេះយើងនឹងមក share ពី technique ក្នុងការ transcribe audio អោយបាន accurate បំផុត »
+                <div className="text-slate-900 dark:text-slate-100 text-sm khmer-reading">
+                  « សួស្តីបងប្អូនទាំងអស់គ្នា! ថ្ងៃនេះយើងនឹងមក share ពី technique ក្នុងការ transcribe audio ឱ្យបានច្បាស់លាស់។ »
                 </div>
               </div>
             </div>
             <div className="mt-6 flex items-center gap-2 text-xs font-medium text-blue-600 dark:text-blue-400">
-              <Check className="h-4 w-4" /> Zero transliteration artifacts
+              <Check className="h-4 w-4" /> Noto Sans Khmer typography &amp; phrase spacing
             </div>
           </div>
 
-          {/* Bento Item 2: Self-Healing Fleet */}
+          {/* Bento Item 2: Multi-Key Gemini Fleet */}
           <div className="apple-glass rounded-3xl p-7 relative overflow-hidden flex flex-col justify-between group">
             <div>
               <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 dark:bg-amber-950/60 px-3 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/20 mb-3">
@@ -445,18 +446,18 @@ export default function Home() {
                 High Availability
               </div>
               <h3 className="text-xl font-bold text-slate-950 dark:text-white">
-                4-Model Self-Healing Fleet
+                Multi-Key Self-Healing Fleet
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Adaptive real-time load balancer automatically routes and retries between Gemini 2.5 Pro, Flash, Thinking, and Invidious audio proxies for 99.99% uptime.
+                Adaptive router distributes batch jobs across rotating Gemini API keys and automatically fails over between models when rate limits or traffic spikes occur.
               </p>
             </div>
             <div className="mt-6 rounded-xl bg-slate-100/80 dark:bg-slate-900/80 p-3 ring-1 ring-slate-200/70 dark:ring-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex items-center justify-between">
               <span className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                Fleet Active
+                Auto-Failover Router
               </span>
-              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Ready</span>
+              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Active</span>
             </div>
           </div>
 
@@ -471,7 +472,7 @@ export default function Home() {
                 Speaker Identification
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Identifies who is speaking and separates conversations with color-coded speaker badges and synchronized audio navigation.
+                Separates multi-speaker interviews and meetings with color-coded speaker badges and clickable timestamps.
               </p>
             </div>
             <div className="mt-4 flex flex-wrap gap-1.5">
@@ -487,44 +488,147 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Bento Item 4: Studio Voice Separation */}
+          {/* Bento Item 4: Smart Audio Extraction */}
           <div className="apple-glass rounded-3xl p-7 relative overflow-hidden flex flex-col justify-between group">
             <div>
               <div className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 dark:bg-rose-950/60 px-3 py-1 text-xs font-semibold text-rose-700 dark:text-rose-300 ring-1 ring-rose-500/20 mb-3">
                 <Sliders className="h-3.5 w-3.5" />
-                Acoustic Studio
+                Fast Media Pipeline
               </div>
               <h3 className="text-xl font-bold text-slate-950 dark:text-white">
-                Voice Isolation & Normalization
+                Smart Audio Extraction
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                In-browser 16kHz mono audio normalization strips out background hiss, fans, and room reverb before transcription begins.
+                Automatically strips heavy video tracks into compact mono speech audio before uploading — cutting upload size up to 10–20× for faster results.
               </p>
             </div>
             <div className="mt-6 flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
               <Headphones className="h-4 w-4 text-rose-500" />
-              <span>Studio-grade voice clarity</span>
+              <span>Resumable uploads up to {maxUploadLabel}</span>
             </div>
           </div>
 
-          {/* Bento Item 5: Cookieless & Private */}
+          {/* Bento Item 5: Private & Tracker-Free */}
           <div className="apple-glass rounded-3xl p-7 relative overflow-hidden flex flex-col justify-between group">
             <div>
               <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 ring-1 ring-emerald-500/20 mb-3">
                 <Lock className="h-3.5 w-3.5" />
-                Cookieless Privacy
+                Private by Design
               </div>
               <h3 className="text-xl font-bold text-slate-950 dark:text-white">
-                100% Private & Tracker-Free
+                Tracker-Free &amp; Account-Scoped
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Zero advertising trackers, zero marketing cookies. Your media is processed ephemerally and never used to train public models.
+                Zero ad trackers or marketing cookies. Saved transcripts and audio links stay private to your signed-in account.
               </p>
             </div>
             <div className="mt-6 flex items-center gap-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
               <ShieldCheck className="h-4 w-4" />
-              <span>GDPR / ePrivacy compliant</span>
+              <span>Private account storage</span>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Clear Tier & Usage Limits Comparison */}
+      <section id="limits" className="scroll-mt-20 content-visibility-auto">
+        <div className="text-center max-w-xl mx-auto mb-10">
+          <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/60 px-3 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 ring-1 ring-emerald-500/20">
+            Transparent Limits
+          </span>
+          <h2 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
+            Start free — upgrade your workflow with sign-in
+          </h2>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+            No credit card required. Choose how you want to transcribe on web or mobile.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {/* Tier 1: Guest */}
+          <div className="apple-glass rounded-3xl p-6 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-950 dark:text-white">Free Guest</h3>
+                <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  No Sign-In
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                Try Signal immediately in your browser.
+              </p>
+              <ul className="mt-5 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" /> Up to 3 single files free</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" /> Instant 15s bilingual demo sample</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" /> Up to {maxUploadLabel} per upload</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" /> Copy &amp; export all 6 formats</li>
+              </ul>
+            </div>
+            <Link
+              href="/transcribe"
+              onClick={resetStudioIfFinished}
+              className="mt-6 w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+            >
+              Try as Guest
+            </Link>
+          </div>
+
+          {/* Tier 2: Free Account */}
+          <div className="apple-glass rounded-3xl p-6 flex flex-col justify-between ring-2 ring-blue-500/30 dark:ring-blue-500/40 relative">
+            <div>
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-950 dark:text-white">Free Account</h3>
+                <span className="rounded-full bg-blue-50 dark:bg-blue-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+                  Recommended
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                Sign in with Google or email for full studio power.
+              </p>
+              <ul className="mt-5 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-blue-500 shrink-0" /> {dailyQuotaMins} mins/day free quota (resets midnight ICT)</li>
+                <li className="flex items-center gap-2"><Layers className="h-3.5 w-3.5 text-blue-500 shrink-0" /> Parallel Batch Queue (up to 30 files)</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-blue-500 shrink-0" /> Permanent Cloud History &amp; inline editing</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-blue-500 shrink-0" /> Bulk export &amp; auto-synced Telegram transcripts</li>
+              </ul>
+            </div>
+            <Link
+              href={session ? '/transcribe' : '/login'}
+              onClick={session ? resetStudioIfFinished : undefined}
+              className="mt-6 w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 py-2.5 text-xs font-bold text-white shadow-xs transition-colors"
+            >
+              {session ? 'Open Studio' : 'Sign In Free'}
+            </Link>
+          </div>
+
+          {/* Tier 3: Telegram Bot */}
+          <div className="apple-glass rounded-3xl p-6 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-950 dark:text-white">Telegram Bot</h3>
+                <span className="rounded-full bg-sky-50 dark:bg-sky-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                  Mobile
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                Forward media straight from your phone chat.
+              </p>
+              <ul className="mt-5 space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-sky-500 shrink-0" /> Voice notes, MP3 &amp; MP4 up to 20 MB</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-sky-500 shrink-0" /> Clean copy-ready blockquote replies</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-sky-500 shrink-0" /> Replies directly to each dropped file</li>
+                <li className="flex items-center gap-2"><Check className="h-3.5 w-3.5 text-sky-500 shrink-0" /> Auto-synced to Web History for editing</li>
+              </ul>
+            </div>
+            <a
+              href="https://t.me/transcript_signal_bot"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-6 w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 py-2.5 text-xs font-bold text-white transition-colors"
+            >
+              <Bot className="h-3.5 w-3.5 text-sky-400" />
+              Open @transcript_signal_bot
+            </a>
           </div>
         </div>
       </section>
@@ -547,9 +651,9 @@ export default function Home() {
               </h2>
 
               <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
-                On your phone? Simply forward voice messages, audio tracks, or video clips to{' '}
+                On your phone? Forward voice messages, audio tracks, or video clips to{' '}
                 <strong className="text-white">@transcript_signal_bot</strong>.
-                Receive clean copy-ready transcripts replied directly to each file and synced to your Web History for .SRT, .VTT, and .TXT export.
+                Each result replies directly to its source file in a clean copy-ready blockquote and syncs automatically to your Web History for .TXT, .MD, .SRT, .VTT, and .JSON export.
               </p>
 
               <div className="pt-2 flex flex-wrap items-center gap-4">
@@ -566,6 +670,7 @@ export default function Home() {
 
                 <Link
                   href="/transcribe"
+                  onClick={resetStudioIfFinished}
                   className="inline-flex items-center gap-2 rounded-2xl bg-white/10 hover:bg-white/15 px-5 py-3 text-sm font-semibold text-white transition-all backdrop-blur-md cursor-pointer"
                 >
                   Open Web Studio
@@ -575,18 +680,18 @@ export default function Home() {
 
               <div className="pt-4 flex flex-wrap items-center gap-4 text-xs text-slate-400">
                 <span className="flex items-center gap-1.5">
-                  <Check className="h-3.5 w-3.5 text-emerald-400" /> Voice notes up to 20MB
+                  <Check className="h-3.5 w-3.5 text-emerald-400" /> Direct media up to 20 MB
                 </span>
                 <span className="flex items-center gap-1.5">
                   <Check className="h-3.5 w-3.5 text-emerald-400" /> Auto-sync to Web History
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <Check className="h-3.5 w-3.5 text-emerald-400" /> Free to use
+                  <Check className="h-3.5 w-3.5 text-emerald-400" /> 1-tap Web Upload for larger files
                 </span>
               </div>
             </div>
 
-            {/* Telegram Chat Mockup */}
+            {/* Authentic Telegram Reply-Threaded Blockquote Mockup */}
             <div className="lg:col-span-5">
               <div className="rounded-2xl border border-white/10 bg-slate-900/90 p-5 shadow-2xl backdrop-blur-md space-y-3 font-sans text-xs">
                 <div className="flex items-center gap-2.5 pb-3 border-b border-white/10">
@@ -594,7 +699,7 @@ export default function Home() {
                     ST
                   </div>
                   <div>
-                    <div className="font-semibold text-white flex items-center gap-1">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
                       Signal Transcript Bot
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                     </div>
@@ -606,27 +711,28 @@ export default function Home() {
                 <div className="flex justify-end">
                   <div className="rounded-2xl rounded-tr-xs bg-blue-600 px-3.5 py-2 text-white max-w-[85%]">
                     <div className="flex items-center gap-2 text-[11px] font-medium">
-                      <FileAudio className="h-3.5 w-3.5" /> Voice_Message_04.ogg (1:14)
+                      <FileAudio className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Voice_Message_04.ogg (1:14)</span>
                     </div>
                   </div>
                 </div>
 
-                {/* Bot Response */}
+                {/* Bot Reply with Quoted Source & Clean Blockquote */}
                 <div className="flex justify-start">
-                  <div className="rounded-2xl rounded-tl-xs bg-slate-800/90 border border-white/10 px-3.5 py-2.5 text-slate-200 max-w-[92%] space-y-1.5">
-                    <div className="flex items-center justify-between text-[10px] text-blue-400 font-semibold">
-                      <span>⚡ TRANSCRIPT READY (Khmer + English)</span>
-                      <span>00:01s</span>
+                  <div className="rounded-2xl rounded-tl-xs bg-slate-800/90 border border-white/10 p-3 text-slate-200 max-w-[94%] space-y-2">
+                    <div className="border-l-2 border-sky-400 pl-2 text-[10px] text-slate-400">
+                      <div className="font-semibold text-sky-300">Reply to Voice_Message_04.ogg</div>
                     </div>
-                    <p className="text-[11px] text-slate-100 leading-snug">
-                      « អរគុណសម្រាប់ការទាក់ទងមក! Welcome to the meeting. We are reviewing the quarterly report today. »
-                    </p>
-                    <div className="pt-1.5 flex items-center gap-2 text-[10px] text-slate-400 border-t border-white/10">
-                      <span>⚡ Synced to Web History:</span>
-                      <span className="text-blue-300 font-mono">.SRT</span>
-                      <span>·</span>
-                      <span className="text-blue-300 font-mono">.TXT</span>
-                    </div>
+                    <blockquote className="rounded-lg border-l-2 border-blue-400 bg-slate-900/70 px-2.5 py-2 text-[11px] text-slate-100 khmer-reading">
+                      អរគុណសម្រាប់ការទាក់ទងមក! Welcome to the meeting. We are reviewing the quarterly report today.
+                    </blockquote>
+                  </div>
+                </div>
+
+                {/* Batch Complete Confirmation */}
+                <div className="flex justify-start">
+                  <div className="rounded-2xl bg-slate-800/70 border border-white/10 px-3 py-1.5 text-[11px] text-emerald-300 font-medium">
+                    ✅ Transcription complete! Synced to Web History.
                   </div>
                 </div>
               </div>
@@ -645,31 +751,31 @@ export default function Home() {
             Everything you need to know
           </h2>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-            Clear answers about accuracy, pricing, privacy, and file compatibility.
+            Clear answers about Khmer accuracy, free quotas, privacy, and file compatibility.
           </p>
         </div>
 
         <div className="max-w-3xl mx-auto space-y-3">
           {[
             {
-              q: 'How accurate is the Khmer script transcription?',
-              a: 'We use a specialized pipeline specifically tuned for Khmer Unicode 15.0, subscript consonants (ជើងអក្សរ), tone markers, and natural Khmer-English code-switching commonly spoken in Cambodian media and meetings. Accuracy regularly exceeds 99.8% on clear audio tracks.'
+              q: 'How does Khmer script transcription work?',
+              a: 'Signal uses Gemini multimodal speech models paired with Khmer phrase-spacing normalization and optional custom vocabulary hints (for book titles, names, and technical terms). You can also lock language to Khmer in Advanced Options and fix any word across the whole file with inline Find & Replace.'
             },
             {
               q: 'Can I transcribe files for free without creating an account?',
-              a: 'Yes! Any visitor can immediately transcribe up to 3 files or test our instant 15-second bilingual sample completely free with zero sign-in. To save your transcripts indefinitely in Cloud History, unlock batch processing, or link Telegram, simply sign in free with Google.'
+              a: `Yes! Visitors can transcribe up to 3 files or try the 15-second bilingual sample with no sign-in. Sign in free with Google or email to get ${dailyQuotaMins} minutes/day, parallel Batch Queue (up to 30 files), persistent Cloud History, and Telegram sync.`
             },
             {
               q: 'What media formats and file sizes are supported?',
-              a: 'We support all standard audio and video formats, including MP3, WAV, MP4, M4A, AAC, FLAC, OGG, WebM, MOV, and MKV. You can upload single files up to 2GB in size, accommodating lectures and long-form podcasts up to 3+ hours.'
+              a: `We support MP3, WAV, MP4, M4A, AAC, FLAC, OGG, WebM, MOV, AVI, and MKV. On the Web Studio you can upload files up to ${maxUploadLabel} directly from your browser. In Telegram, direct bot uploads support up to 20 MB (with a 1-tap button to upload larger files on the web).`
             },
             {
-              q: 'Do you use tracking cookies or sell my audio data?',
-              a: 'Never. We use strictly necessary, cryptographically signed session tokens for user authentication. There are zero tracking pixels, zero marketing cookies, and zero third-party data broker integrations. Your audio is processed ephemerally and never used for public model training.'
+              q: 'Do you use tracking cookies or share my transcripts?',
+              a: 'No. We only use strictly necessary signed session cookies for authentication — zero ad trackers and zero marketing cookies. Saved transcripts in your Cloud History are private to your account.'
             },
             {
               q: 'How does the Telegram bot companion work?',
-              a: 'Open @transcript_signal_bot in Telegram, tap Start, and forward any voice message, audio file, or video clip. The bot replies directly to each media file with clean, copy-ready paragraphs and automatically syncs everything to your Web History for editing and .SRT/.VTT/.TXT export.'
+              a: 'Open @transcript_signal_bot in Telegram, tap Start, and forward any voice note, audio file, or video clip. The bot replies directly to each media message with clean, copy-ready paragraphs and automatically saves everything to your Web History for editing and .TXT/.MD/.SRT/.VTT/.JSON export.'
             }
           ].map((item, idx) => (
             <div
@@ -703,23 +809,24 @@ export default function Home() {
         <div className="max-w-2xl mx-auto space-y-4">
           <div className="inline-flex items-center gap-2 rounded-full bg-white/20 px-3.5 py-1 text-xs font-semibold text-white backdrop-blur-md">
             <Sparkles className="h-3.5 w-3.5" />
-            <span>Ready in seconds</span>
+            <span>Ready when you are</span>
           </div>
 
           <h2 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight text-white">
-            Start transcribing with verbatim accuracy today
+            Start transcribing with clear Khmer &amp; English output
           </h2>
 
           <p className="text-sm sm:text-base text-blue-100 max-w-xl mx-auto leading-relaxed">
-            Try 3 files free or test with our instant sample. No credit card required.
+            Try 3 files free without signing in, or sign in free for {dailyQuotaMins} mins/day, batch uploads, and Cloud History.
           </p>
 
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
             <Link
               href="/transcribe"
+              onClick={resetStudioIfFinished}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-white px-6 py-3.5 text-sm font-bold text-slate-950 shadow-md hover:bg-slate-100 transition-all active:scale-95 cursor-pointer"
             >
-              Start Transcribing Free
+              {session ? 'Open Transcription Studio' : 'Start Transcribing Free'}
               <ArrowRight className="h-4 w-4 text-indigo-600" />
             </Link>
 
