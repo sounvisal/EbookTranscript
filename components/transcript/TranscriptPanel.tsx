@@ -15,6 +15,7 @@ import {
   Check,
   Copy,
   Link2,
+  ArrowLeft,
   ArrowUpRight,
   Download,
   RefreshCw,
@@ -26,6 +27,7 @@ import {
   User,
   Users,
   Pencil,
+  Plus,
   X,
   Edit3,
   Loader2,
@@ -43,6 +45,25 @@ import { buildWordTimeline } from '@/lib/transcriptSync'
 import { getMediaBlob, saveMediaBlob } from '@/lib/mediaStorage'
 import { createTranscriptSlug } from '@/lib/transcriptSlug'
 import Link from 'next/link'
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function renderHighlightedText(text: string, query: string): React.ReactNode {
+  if (!query) return text
+  const parts = text.split(new RegExp(`(${escapeRegExp(query)})`, 'gi'))
+  if (parts.length <= 1) return text
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark key={idx} className="rounded-xs bg-amber-200/90 text-slate-950 dark:bg-amber-600/60 dark:text-white">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  )
+}
 
 const SPEAKER_REGEX = /^(?:\[?(?:Speaker\s*[A-Za-z0-9]+|Person\s*[A-Za-z0-9]+|Host|Guest|Interviewer|Interviewee|អ្នកនិយាយ\s*[០-៩0-9]+)\]?)\s*[:：]\s*/i
 
@@ -108,7 +129,16 @@ function getSpeakerStyle(speaker: string) {
 
 export default function TranscriptPanel() {
   const { data: session } = useSession()
-  const { transcript, file, audioBlob, audioUrl: storeAudioUrl, customAudioUrl, resetAll: storeResetAll, updateTranscriptContent, advancedOptions } = useTranscriptStore()
+  const { transcript, file, audioBlob, audioUrl: storeAudioUrl, customAudioUrl, resetAll: storeResetAll, updateTranscriptContent, advancedOptions, batchJobs, setInputMode } = useTranscriptStore()
+
+  const handleReturnToBatch = () => {
+    if (hasUnsavedChanges && !window.confirm("Leave this transcript with unsaved changes?")) return
+    setInputMode('batch')
+    storeResetAll()
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', '/transcribe')
+    }
+  }
 
   const resetAll = () => {
     if (hasUnsavedChanges && !window.confirm("Leave this transcript with unsaved changes?")) return
@@ -225,25 +255,31 @@ export default function TranscriptPanel() {
   }, [initialSegments, baseText, resetHistory])
 
   // Search in transcript state
-  const [highlightedSegmentIdx, setHighlightedSegmentIdx] = useState<number | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
 
-  const handleSearchJump = useCallback((segmentIndex: number, time: number) => {
-    setHighlightedSegmentIdx(segmentIndex)
-    requestSeek(time)
+  const handleSearchJump = useCallback((matchIndex: number, time?: number) => {
+    setHighlightedIndex(matchIndex)
+    if (typeof time === 'number') {
+      requestSeek(time)
+    }
     setFollowPaused(true)
-    setViewMode('timestamps')
+    const targetIdPrefix = viewMode === 'paragraphs' ? 'paragraph-' : 'segment-'
     setTimeout(() => {
-      const el = document.getElementById(`segment-${segmentIndex}`)
+      const el = document.getElementById(`${targetIdPrefix}${matchIndex}`)
       const container = scrollRef.current
       if (el && container) {
-        container.scrollTo({ top: container.scrollTop + el.getBoundingClientRect().top - container.getBoundingClientRect().top - (toolbarRef.current?.offsetHeight || 0) - 24,
-          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+        container.scrollTo({
+          top: container.scrollTop + el.getBoundingClientRect().top - container.getBoundingClientRect().top - (toolbarRef.current?.offsetHeight || 0) - 24,
+          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+        })
       }
     }, 50)
-  }, [requestSeek, setFollowPaused, setViewMode, setHighlightedSegmentIdx])
+  }, [requestSeek, setFollowPaused, viewMode])
 
   const handleSearchClear = useCallback(() => {
-    setHighlightedSegmentIdx(null)
+    setSearchQuery('')
+    setHighlightedIndex(null)
   }, [])
 
   const sourceName = transcript?.source || (file ? file.name : 'Transcript')
@@ -658,16 +694,16 @@ export default function TranscriptPanel() {
       )}
 
       {/* Header Card */}
-      <div className="border-b border-slate-200/60 bg-gradient-to-b from-white/90 to-slate-50/50 p-3.5 dark:border-slate-800 dark:from-slate-900/90 dark:to-slate-950/50 sm:flex sm:items-center sm:justify-between sm:p-7">
+      <div className="border-b border-slate-200/60 bg-gradient-to-b from-white/90 to-slate-50/50 p-3.5 dark:border-slate-800 dark:from-slate-900/90 dark:to-slate-950/50 sm:flex sm:items-center sm:justify-between sm:gap-4 sm:px-6 sm:py-5">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-            <span className="flex h-2 w-2 rounded-full bg-emerald-500" />
-            <span className="flex items-center gap-1">
-              <CheckCircle2 className="h-3.5 w-3.5" /> Transcription Finished
-            </span>
-          </div>
+          {!transcript?.alreadySaved && (
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>Transcription Finished</span>
+            </div>
+          )}
           {isRenamingTitle ? (
-            <div className="mt-1.5 flex items-center gap-1.5">
+            <div className="mt-1 flex items-center gap-1.5">
               <input
                 type="text"
                 autoFocus
@@ -704,8 +740,8 @@ export default function TranscriptPanel() {
               </button>
             </div>
           ) : (
-            <div className="mt-1 sm:mt-2 flex items-center gap-2 min-w-0">
-              <h2 className="truncate text-base font-bold tracking-tight text-slate-950 dark:text-white sm:text-2xl" title={sourceName}>
+            <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
+              <h2 className="truncate text-base font-bold tracking-tight text-slate-950 dark:text-white sm:text-xl" title={sourceName}>
                 {sourceName}
               </h2>
               {transcript?.id && session && (
@@ -721,16 +757,22 @@ export default function TranscriptPanel() {
               )}
             </div>
           )}
-          <div className="mt-1.5 hidden flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400 sm:flex">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400">
             <span className="rounded-md bg-white dark:bg-slate-800 px-2 py-0.5 ring-1 ring-slate-200/70 dark:ring-slate-700 font-mono text-slate-700 dark:text-slate-300">
               {wordCount.toLocaleString()} {isKhmerTranscript ? 'words (est.)' : 'words'}
             </span>
-            <span>·</span>
-            <span>{liveText.length.toLocaleString()} characters</span>
+            {Boolean(transcript?.duration && transcript.duration > 0) && (
+              <>
+                <span>·</span>
+                <span className="font-mono">{formatTimestamp(transcript!.duration!)}</span>
+              </>
+            )}
+            <span className="hidden sm:inline">·</span>
+            <span className="hidden sm:inline">{liveText.length.toLocaleString()} chars</span>
             {transcript?.language && transcript.language !== 'auto' && (
               <>
                 <span>·</span>
-                <span className="rounded-full bg-blue-50 dark:bg-blue-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+                <span className="rounded-full bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-blue-700 dark:text-blue-300">
                   {transcript.language}
                 </span>
               </>
@@ -738,58 +780,78 @@ export default function TranscriptPanel() {
             {detectedSpeakers.length > 0 && (
               <>
                 <span>·</span>
-                <span className="rounded-full bg-purple-50 dark:bg-purple-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-purple-700 dark:text-purple-300 ring-1 ring-purple-500/20 flex items-center gap-1">
+                <span className="rounded-full bg-purple-50 dark:bg-purple-950/60 px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold text-purple-700 dark:text-purple-300 ring-1 ring-purple-500/20 inline-flex items-center gap-1">
                   <Users className="h-3 w-3" />
-                  {detectedSpeakers.length} {detectedSpeakers.length === 1 ? 'Speaker' : 'Speakers'} Diarized
+                  {detectedSpeakers.length}
                 </span>
               </>
             )}
           </div>
         </div>
 
-        <div className="mt-2 flex flex-wrap items-center gap-2 sm:mt-0">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 sm:mt-0 sm:shrink-0 sm:gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span role="status" aria-live="polite" data-testid="save-status" className={
-              'rounded-full px-3 py-1 text-xs font-semibold ' + (saveStatus === 'error' ? 'bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300'
+              'rounded-full px-2.5 py-1 text-xs font-semibold ' + (saveStatus === 'error' ? 'bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300'
                 : draftDirty || saveStatus !== 'saved' ? 'bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-300' : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300')
             }>{draftDirty ? 'Unsaved changes' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'saved' ? 'Saved' : saveStatus === 'error' ? 'Save failed — changes remain in this tab' : 'Not saved'}</span>
-            {saveStatus === 'error' && !draftDirty && <button type="button" onClick={() => saveSnapshot({ text: liveText, segments: liveSegments })} className="min-h-9 rounded-lg px-3 text-sm font-semibold text-red-700 underline dark:text-red-300">Retry save</button>}
+            {saveStatus === 'error' && !draftDirty && <button type="button" onClick={() => saveSnapshot({ text: liveText, segments: liveSegments })} className="min-h-8 rounded-lg px-2 text-xs font-semibold text-red-700 underline dark:text-red-300 cursor-pointer">Retry save</button>}
             {saveSuccessMessage && <span className="text-xs text-slate-500" role="status">{saveSuccessMessage}</span>}
           </div>
+
           {transcript?.id && (
             <button
+              type="button"
               onClick={handleCopyShareLink}
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer"
               title="Copy link to this transcript (requires your account sign-in)"
             >
               {copiedShareLink ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-500" />
-                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Private Link Copied</span>
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Link Copied</span>
                 </>
               ) : (
                 <>
                   <Link2 className="h-3 w-3 text-slate-500" />
-                  <span>Copy Private Link</span>
+                  <span className="hidden sm:inline">Copy Private Link</span>
+                  <span className="sm:hidden">Link</span>
                 </>
               )}
             </button>
           )}
 
-          {session ? (
+          {session && (
             <Link
               href="/history"
-              className="inline-flex items-center gap-1.5 rounded-full bg-white/90 dark:bg-slate-900/90 px-3.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 ring-1 ring-slate-200/80 dark:ring-slate-700 shadow-2xs hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+              className="inline-flex items-center gap-1 rounded-full bg-white/90 dark:bg-slate-900/90 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 ring-1 ring-slate-200/80 dark:ring-slate-700 shadow-2xs hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
               title="View all transcripts in history"
             >
-              <span>Open history ↗</span>
+              <span>History ↗</span>
             </Link>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/90 dark:bg-slate-900/90 px-3.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 ring-1 ring-slate-200/80 dark:ring-slate-700 shadow-2xs">
-              <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
-              Guest Preview
-            </span>
           )}
+
+          {batchJobs.length > 0 && (
+            <button
+              type="button"
+              onClick={handleReturnToBatch}
+              className="inline-flex items-center gap-1 rounded-full border border-purple-200/80 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/50 px-2.5 py-1 text-xs font-semibold text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/60 transition-colors cursor-pointer"
+              title="Return to your active batch queue without losing files"
+            >
+              <ArrowLeft className="h-3 w-3" />
+              <span>Batch ({batchJobs.length})</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={resetAll}
+            className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 cursor-pointer"
+            title="Upload and transcribe another audio or video file"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>New Transcript</span>
+          </button>
         </div>
       </div>
 
@@ -801,7 +863,7 @@ export default function TranscriptPanel() {
           if (!toolbarRef.current?.contains(event.target as Node) && ['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(event.key)) setFollowPaused(true)
         }}>
       <div ref={toolbarRef} className="sticky top-0 z-20 bg-white dark:bg-slate-950">
-      <div className="border-b border-slate-200/60 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-900/60 sm:p-4 sm:px-7">
+      <div className="border-b border-slate-200/60 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-900/60 sm:px-5 sm:py-3">
         <AudioPlayer
           src={audioUrl}
           text={liveText}
@@ -824,8 +886,8 @@ export default function TranscriptPanel() {
         />
       </div>
 
-      <TranscriptToolbar viewMode={viewMode} setViewMode={setViewMode} segments={liveSegments} text={liveText}
-        sourceName={sourceName} language={transcript?.language} onSearchJump={handleSearchJump} onSearchClear={handleSearchClear}
+      <TranscriptToolbar viewMode={viewMode} setViewMode={setViewMode} paragraphs={paragraphs} segments={liveSegments} text={liveText}
+        sourceName={sourceName} language={transcript?.language} onSearchQueryChange={setSearchQuery} onSearchJump={handleSearchJump} onSearchClear={handleSearchClear}
         onReplaceAll={handleReplaceAll}
         onUndo={handleUndo} onRedo={handleRedo} canUndo={canUndo} canRedo={canRedo} copied={copied} onCopy={handleCopy} onReset={resetAll}
         wordSync={wordSyncEnabled} setWordSync={setWordSyncEnabled} follow={followPlayback}
@@ -938,11 +1000,18 @@ export default function TranscriptPanel() {
                   )
                 }
 
+                const isParaSearchMatch = viewMode === 'paragraphs' && highlightedIndex === pIdx
+
                 return (
                   <div
                     key={pIdx}
+                    id={`paragraph-${pIdx}`}
                     onDoubleClick={(e) => handleStartEditParagraph(pIdx, e)}
-                    className="group relative space-y-1.5 rounded-2xl p-3.5 -mx-3.5 transition-all hover:bg-slate-100/50 dark:hover:bg-slate-800/30"
+                    className={`group relative space-y-1.5 rounded-2xl p-3.5 -mx-3.5 transition-all ${
+                      isParaSearchMatch
+                        ? 'ring-2 ring-amber-400 bg-amber-50/80 dark:bg-amber-950/30'
+                        : 'hover:bg-slate-100/50 dark:hover:bg-slate-800/30'
+                    }`}
                     title="Double-click to edit paragraph"
                   >
                     <div className="flex items-center justify-between">
@@ -966,7 +1035,7 @@ export default function TranscriptPanel() {
                       </button>
                     </div>
                     <p className={`whitespace-pre-wrap selection:bg-blue-100 dark:selection:bg-blue-900 ${paragraphSizeClass} ${hasKhmerScript(paragraph) ? 'khmer-reading' : 'leading-8'}`}>
-                      {speaker ? paraBody : paragraph}
+                      {renderHighlightedText(speaker ? paraBody : paragraph, searchQuery)}
                     </p>
                   </div>
                 )
@@ -1032,7 +1101,7 @@ export default function TranscriptPanel() {
                 }
 
                 const tokens = timelines[segIdx].tokens
-                const isSearchMatch = highlightedSegmentIdx === segIdx
+                const isSearchMatch = viewMode === 'timestamps' && highlightedIndex === segIdx
 
                 return (
                   <div
@@ -1086,12 +1155,13 @@ export default function TranscriptPanel() {
 
                       <p className={`whitespace-pre-wrap text-slate-800 dark:text-slate-200 ${readingSizeClass} ${hasKhmerScript(segment.text) ? 'khmer-reading' : 'leading-relaxed'}`}>
                         {tokens.map((token, tokenIdx) => {
-                          if (token.start === undefined || token.end === undefined) return <span key={tokenIdx}>{token.text}</span>
+                          const content = searchQuery ? renderHighlightedText(token.text, searchQuery) : token.text
+                          if (token.start === undefined || token.end === undefined) return <span key={tokenIdx}>{content}</span>
                           const isThisWordActive = Boolean(audioUrl) && isSegmentActive && wordSyncEnabled && tokenIdx === activeTokenIndex
                           return <span key={tokenIdx} ref={isThisWordActive ? activeWordRef : null} data-active-word={isThisWordActive}
                             onClick={event => { event.stopPropagation(); if (!window.getSelection()?.toString()) requestSeek(Math.max(0, token.start! - syncOffset)) }}
                             className={isThisWordActive ? 'rounded-sm bg-blue-600 text-white ring-2 ring-blue-600' : 'cursor-pointer rounded-sm hover:bg-blue-100 dark:hover:bg-blue-950'}
-                            title={'Jump to ' + formatTimestamp(token.start)}>{token.text}</span>
+                            title={'Jump to ' + formatTimestamp(token.start)}>{content}</span>
                         })}
                       </p>
                     </div>

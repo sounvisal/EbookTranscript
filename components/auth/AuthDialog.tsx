@@ -45,7 +45,7 @@ export default function AuthDialog() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const initialMode = searchParams.get('mode') === 'register' ? 'register' : 'login'
-  const callbackUrl = searchParams.get('callbackUrl') || '/'
+  const callbackUrl = searchParams.get('callbackUrl') || '/transcribe'
   const providerError = getProviderErrorMessage(searchParams.get('error'))
 
   const [mode, setMode] = useState<AuthMode>(initialMode)

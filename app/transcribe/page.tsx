@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, Suspense } from 'react'
+import { useEffect, useRef, useState, Suspense } from 'react'
 import { useParams, useSearchParams, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { useSession, signIn } from 'next-auth/react'
@@ -40,10 +40,21 @@ function TranscribeContent() {
 
   const [isLoadingDeepLink, setIsLoadingDeepLink] = useState(false)
   const [deepLinkError, setDeepLinkError] = useState<'unauthorized' | 'not_found' | 'error' | null>(null)
+  const [deepLinkRetryKey, setDeepLinkRetryKey] = useState(0)
 
   // Resolve target ID from clean path /transcribe/[slug] or ?id=... or ?slug=...
   const rawSlug = (params?.slug as string) || searchParams.get('slug') || searchParams.get('id')
   const targetId = extractIdFromSlug(rawSlug)
+  const prevTargetIdRef = useRef<string | null>(targetId)
+
+  // Reset finished transcript when navigating from a specific /transcribe/[slug] back to clean /transcribe
+  useEffect(() => {
+    const prev = prevTargetIdRef.current
+    prevTargetIdRef.current = targetId
+    if (prev && !targetId && status === 'complete') {
+      resetAll()
+    }
+  }, [targetId, status, resetAll])
 
   // Auto-load demo if ?demo=1 query parameter is passed
   useEffect(() => {
@@ -116,7 +127,7 @@ function TranscribeContent() {
     return () => {
       isCancelled = true
     }
-  }, [targetId, authStatus, accountId, currentTranscript?.id, status, setTranscriptWithAudio])
+  }, [targetId, authStatus, accountId, currentTranscript?.id, status, setTranscriptWithAudio, deepLinkRetryKey])
 
   return (
     <div className={`mx-auto w-full max-w-5xl px-4 pb-24 sm:space-y-8 sm:px-6 sm:pt-10 ${status === 'complete' ? 'space-y-3 pt-3' : 'space-y-8 pt-8'}`}>
@@ -213,6 +224,35 @@ function TranscribeContent() {
             >
               Start New Transcription
             </Link>
+          </div>
+        ) : deepLinkError === 'error' ? (
+          <div className="flex flex-col items-center justify-center p-14 text-center rounded-3xl border border-amber-200/80 dark:border-amber-900/60 bg-white/80 dark:bg-slate-900/70 shadow-xs">
+            <div className="h-12 w-12 rounded-2xl bg-amber-50 dark:bg-amber-950/50 flex items-center justify-center text-amber-600 dark:text-amber-400 mb-4 ring-1 ring-amber-500/20">
+              <AlertCircle className="h-6 w-6" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">Could Not Load Transcript</h2>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md">
+              A network or server issue interrupted loading this transcript. Your saved text is safe.
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setDeepLinkRetryKey((k) => k + 1)}
+                className="apple-btn-primary rounded-full px-5 py-2 text-xs sm:text-sm font-semibold text-white cursor-pointer"
+              >
+                Try Again
+              </button>
+              <Link
+                href="/transcribe"
+                onClick={() => {
+                  setDeepLinkError(null)
+                  resetAll()
+                }}
+                className="rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
+              >
+                Start New Transcription
+              </Link>
+            </div>
           </div>
         ) : (
           <AnimatePresence mode="wait">

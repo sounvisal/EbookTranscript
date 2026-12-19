@@ -70,10 +70,9 @@ export default function MediaUploadZone() {
     if (!session && !recovery && typeof window !== 'undefined') {
       const guestCount = Number(localStorage.getItem('signal_guest_count') || '0')
       if (guestCount >= 3) {
-        signIn()
+        setDropWarning('You have used all 3 free guest transcriptions. Sign in free to continue with cloud history and batch uploads.')
         return
       }
-      localStorage.setItem('signal_guest_count', String(guestCount + 1))
     }
 
     const store = useTranscriptStore
@@ -104,6 +103,10 @@ export default function MediaUploadZone() {
         } catch { /* The transcript is ready even if local audio storage fails. */ }
       }
       if (!isCurrent()) return
+      if (!session && typeof window !== 'undefined') {
+        const guestCount = Number(localStorage.getItem('signal_guest_count') || '0')
+        localStorage.setItem('signal_guest_count', String(guestCount + 1))
+      }
       setTranscript({
         id: data.id,
         alreadySaved: data.alreadySaved,
@@ -143,14 +146,25 @@ export default function MediaUploadZone() {
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
             <span className="break-words">{dropWarning}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setDropWarning(null)}
-            aria-label="Dismiss warning"
-            className="rounded-lg p-1 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {!session && dropWarning.includes('free guest') && (
+              <button
+                type="button"
+                onClick={() => signIn()}
+                className="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                Sign in Free
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDropWarning(null)}
+              aria-label="Dismiss warning"
+              className="rounded-lg p-1 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

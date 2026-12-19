@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import {
   FileAudio,
@@ -19,7 +19,8 @@ import {
   Globe,
   Film
 } from 'lucide-react'
-import { MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { formatUploadLimit, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { useTranscriptStore } from '@/store/transcriptStore'
 
 type ExportFormatKey = 'txt' | 'srt' | 'vtt' | 'json'
 
@@ -141,6 +142,18 @@ const COMPATIBLE_TOOLS = [
 export default function FormatsPage() {
   const [activeTab, setActiveTab] = useState<ExportFormatKey>('txt')
   const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    const syncFromHash = () => {
+      const hash = window.location.hash.replace(/^#/, '').toLowerCase()
+      if (hash === 'txt' || hash === 'srt' || hash === 'vtt' || hash === 'json') {
+        setActiveTab(hash)
+      }
+    }
+    syncFromHash()
+    window.addEventListener('hashchange', syncFromHash)
+    return () => window.removeEventListener('hashchange', syncFromHash)
+  }, [])
 
   const handleCopy = async () => {
     try {
@@ -411,11 +424,15 @@ export default function FormatsPage() {
             Ready to Transcribe Your Media?
           </h2>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-            Upload single files or multi-file batches up to {MAX_MEDIA_UPLOAD_MB} MB each. High precision speech recognition with export in seconds.
+            Upload single files or multi-file batches up to {formatUploadLimit(MAX_MEDIA_UPLOAD_MB)} each. High precision speech recognition with export in seconds.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <Link
-              href="/"
+              href="/transcribe"
+              onClick={() => {
+                const { status, resetAll } = useTranscriptStore.getState()
+                if (status === 'complete' || status === 'error') resetAll()
+              }}
               className="apple-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white shadow-md transition-transform active:scale-95"
             >
               <span>Transcribe Now</span>

@@ -68,3 +68,18 @@ export function downloadVtt(text: string, source: string = 'transcript', segment
 
   downloadFile(vtt, `${source}.vtt`, 'text/vtt;charset=utf-8')
 }
+
+export function downloadJson(text: string, source: string = 'transcript', segments?: TranscriptSegment[]) {
+  const timedSegments = buildDisplaySegments(text, segments)
+  const cleanTitle = source.replace(/\.[^./\\]+$/, '') || 'transcript'
+  const payload = JSON.stringify(
+    {
+      source,
+      text,
+      segments: timedSegments
+    },
+    null,
+    2
+  )
+  downloadFile(payload, `${cleanTitle}.json`, 'application/json;charset=utf-8')
+}

@@ -7,6 +7,7 @@ import { useSession, signIn, signOut } from 'next-auth/react'
 import Image from 'next/image'
 import { Sparkles, ShieldCheck, ChevronDown, Clock, History, LogOut, Infinity as InfinityIcon } from 'lucide-react'
 import ThemeToggle from '@/components/layout/ThemeToggle'
+import { useTranscriptStore } from '@/store/transcriptStore'
 
 type QuotaInfo = {
   available: boolean
@@ -90,7 +91,18 @@ export default function NavBar() {
         <div className="contents">
           <div className="col-span-2 row-start-2 flex min-w-0 items-center overflow-x-auto whitespace-nowrap rounded-full bg-slate-100/80 dark:bg-slate-900/80 p-1 ring-1 ring-slate-200/50 dark:ring-slate-800/50 md:col-span-1 md:row-start-auto md:justify-self-end">
             <Link href="/" className={linkClass('/')}>Home</Link>
-            <Link href="/transcribe" className={linkClass('/transcribe')}>Transcribe</Link>
+            <Link
+              href="/transcribe"
+              onClick={() => {
+                const { status, resetAll } = useTranscriptStore.getState()
+                if (status === 'complete' || status === 'error') {
+                  resetAll()
+                }
+              }}
+              className={linkClass('/transcribe')}
+            >
+              Transcribe
+            </Link>
             <Link href="/history" className={linkClass('/history')}>History</Link>
             <Link href="/formats" className={linkClass('/formats')}>Formats</Link>
             {session?.user?.role === 'admin' && (

@@ -643,7 +643,195 @@ export default function HistoryPage() {
             )}
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <>
+            {/* Mobile Card List (< md) — all actions visible without sideways scrolling */}
+            <div className="md:hidden">
+              <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 px-4 py-3 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all transcripts on this page"
+                    checked={allSelectedOnPage}
+                    onChange={toggleSelectAllOnPage}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  />
+                  <span>Select all on page</span>
+                </label>
+                <span className="text-[11px] font-medium text-slate-400">{history.length} shown</span>
+              </div>
+
+              <div className="divide-y divide-slate-100/80 dark:divide-slate-800/80">
+                {history.map((item) => {
+                  const sourceName = getSourceName(item)
+                  const isTelegram = item.source?.toLowerCase().startsWith('telegram')
+                  const isLink = !isTelegram && !item.filename && item.source !== 'file'
+                  const isExpanded = expandedId === item.id
+                  const isSelected = selectedIds.includes(item.id)
+                  const detailText = details[item.id]
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-4 transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50/50 dark:bg-blue-950/30'
+                          : isExpanded
+                          ? 'bg-blue-50/20 dark:bg-blue-950/15'
+                          : ''
+                      }`}
+                    >
+                      <div className="flex items-start gap-3" onClick={() => togglePreview(item)}>
+                        <div className="pt-1" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${sourceName}`}
+                            checked={isSelected}
+                            onChange={(event) => toggleSelectItem(item.id, event)}
+                            className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          />
+                        </div>
+
+                        <span
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                            isTelegram
+                              ? 'bg-sky-50 text-sky-600 dark:bg-sky-950/50 dark:text-sky-400 ring-1 ring-sky-500/15'
+                              : isLink
+                              ? 'bg-purple-50 text-purple-600 dark:bg-purple-950/50 dark:text-purple-400 ring-1 ring-purple-500/10'
+                              : 'bg-blue-50 text-blue-600 dark:bg-blue-950/50 dark:text-blue-400 ring-1 ring-blue-500/10'
+                          }`}
+                        >
+                          {isTelegram ? (
+                            <Bot className="h-4 w-4" />
+                          ) : isLink ? (
+                            <Link2 className="h-4 w-4" />
+                          ) : (
+                            <FileAudio className="h-4 w-4" />
+                          )}
+                        </span>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-bold text-slate-900 dark:text-white" title={sourceName}>
+                            {sourceName}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            <span>{isTelegram ? 'Telegram' : isLink ? 'Link' : 'Web'}</span>
+                            <span>·</span>
+                            <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                              {item.language || 'Auto'}
+                            </span>
+                            {item.wordCount != null && (
+                              <>
+                                <span>·</span>
+                                <span className="font-mono">{item.wordCount.toLocaleString()}w</span>
+                              </>
+                            )}
+                            <span>·</span>
+                            <span>
+                              {new Date(item.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                            </span>
+                            {localAudioMap[item.id] && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                Audio Ready
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          aria-label={isExpanded ? 'Collapse preview' : 'Expand preview'}
+                          className="shrink-0 p-1 text-slate-400 cursor-pointer"
+                        >
+                          {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                        </button>
+                      </div>
+
+                      {/* Always-reachable mobile action row */}
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5 pl-7">
+                        <button
+                          type="button"
+                          onClick={(event) => handleReviewInPlayer(item, event)}
+                          className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                        >
+                          <Headphones className="h-3.5 w-3.5" /> Open
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(event) => handleCopy(item.id, event)}
+                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          {copiedDetailId === item.id ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                          <span>{copiedDetailId === item.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(event) => handleDownload(item, event)}
+                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" /> TXT
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(event) => handleCopyLink(item, event)}
+                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                          title="Copy private link"
+                        >
+                          {copiedLinkId === item.id ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Link2 className="h-3.5 w-3.5" />}
+                        </button>
+
+                        {confirmDeleteId === item.id ? (
+                          <div className="ml-auto inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(event) => void handleDelete(item.id, event)}
+                              disabled={deletingId === item.id}
+                              className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setConfirmDeleteId(item.id)
+                            }}
+                            disabled={deletingId === item.id}
+                            aria-label={`Delete ${sourceName}`}
+                            className="ml-auto rounded-full p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400 cursor-pointer"
+                          >
+                            {deletingId === item.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                          </button>
+                        )}
+                      </div>
+
+                      {isExpanded && (
+                        <div className={`mt-3 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 text-sm text-slate-800 dark:text-slate-200 max-h-60 overflow-y-auto whitespace-pre-wrap ${hasKhmerScript(detailText) ? 'khmer-reading' : 'leading-relaxed'}`}>
+                          {loadingDetailId === item.id ? (
+                            <div className="flex items-center justify-center p-4 text-xs text-slate-400">
+                              <Loader2 className="h-4 w-4 animate-spin mr-2" /> Loading transcript...
+                            </div>
+                          ) : (
+                            detailText || 'No transcript text available.'
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Desktop Table (>= md) */}
+            <div className="hidden md:block overflow-x-auto">
             <table className="w-full min-w-[780px] border-collapse text-left">
               <thead className="border-b border-slate-200/60 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <tr>
@@ -891,6 +1079,7 @@ export default function HistoryPage() {
               </tbody>
             </table>
           </div>
+          </>
         )}
 
         {/* Pagination */}

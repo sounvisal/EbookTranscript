@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import Image from 'next/image'
 import { Sparkles, ShieldCheck, Heart, Send, ExternalLink, Zap } from 'lucide-react'
+import { useTranscriptStore } from '@/store/transcriptStore'
 
 export default function Footer() {
   const currentYear = new Date().getFullYear()
@@ -45,7 +46,14 @@ export default function Footer() {
             </h3>
             <ul className="flex flex-col gap-2.5 text-xs text-slate-600 dark:text-slate-400">
               <li>
-                <Link href="/transcribe" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
+                <Link
+                  href="/transcribe"
+                  onClick={() => {
+                    const { status, resetAll } = useTranscriptStore.getState()
+                    if (status === 'complete' || status === 'error') resetAll()
+                  }}
+                  className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                >
                   Web Transcriber
                 </Link>
               </li>

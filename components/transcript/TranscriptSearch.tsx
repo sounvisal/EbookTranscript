@@ -5,20 +5,26 @@ import { Search, X, ChevronUp, ChevronDown, Replace, Check } from 'lucide-react'
 import type { TranscriptSegment } from '@/lib/transcript'
 
 interface TranscriptSearchProps {
+  viewMode: 'paragraphs' | 'timestamps'
+  paragraphs: string[]
   segments: TranscriptSegment[]
-  onJumpTo: (segmentIndex: number, time: number) => void
+  onQueryChange?: (query: string) => void
+  onJumpTo: (index: number, time?: number) => void
   onClear: () => void
   onReplaceAll?: (find: string, replaceWith: string) => number
 }
 
 export function TranscriptSearch({
+  viewMode,
+  paragraphs,
   segments,
+  onQueryChange,
   onJumpTo,
   onClear,
   onReplaceAll
 }: TranscriptSearchProps) {
   const [query, setQuery] = useState('')
-  const [matches, setMatches] = useState<Array<{ segmentIndex: number; time: number }>>([])
+  const [matches, setMatches] = useState<Array<{ index: number; time?: number }>>([])
   const [currentMatchIndex, setCurrentMatchIndex] = useState(0)
   const [showReplace, setShowReplace] = useState(false)
   const [replaceText, setReplaceText] = useState('')
@@ -26,6 +32,8 @@ export function TranscriptSearch({
 
   useEffect(() => {
     const trimmed = query.trim()
+    onQueryChange?.(trimmed)
+
     if (!trimmed) {
       setMatches([])
       setCurrentMatchIndex(0)
@@ -34,34 +42,42 @@ export function TranscriptSearch({
     }
 
     const lowerQuery = trimmed.toLowerCase()
-    const found: Array<{ segmentIndex: number; time: number }> = []
+    const found: Array<{ index: number; time?: number }> = []
 
-    segments.forEach((seg, idx) => {
-      if (seg.text.toLowerCase().includes(lowerQuery)) {
-        found.push({ segmentIndex: idx, time: seg.start })
-      }
-    })
+    if (viewMode === 'paragraphs') {
+      paragraphs.forEach((para, idx) => {
+        if (para.toLowerCase().includes(lowerQuery)) {
+          found.push({ index: idx })
+        }
+      })
+    } else {
+      segments.forEach((seg, idx) => {
+        if (seg.text.toLowerCase().includes(lowerQuery)) {
+          found.push({ index: idx, time: seg.start })
+        }
+      })
+    }
 
     setMatches(found)
     setCurrentMatchIndex(0)
 
     if (found.length > 0) {
-      onJumpTo(found[0].segmentIndex, found[0].time)
+      onJumpTo(found[0].index, found[0].time)
     }
-  }, [query, segments, onClear, onJumpTo])
+  }, [query, viewMode, paragraphs, segments, onQueryChange, onClear, onJumpTo])
 
   const handleNext = () => {
     if (matches.length === 0) return
     const nextIndex = (currentMatchIndex + 1) % matches.length
     setCurrentMatchIndex(nextIndex)
-    onJumpTo(matches[nextIndex].segmentIndex, matches[nextIndex].time)
+    onJumpTo(matches[nextIndex].index, matches[nextIndex].time)
   }
 
   const handlePrev = () => {
     if (matches.length === 0) return
     const prevIndex = (currentMatchIndex - 1 + matches.length) % matches.length
     setCurrentMatchIndex(prevIndex)
-    onJumpTo(matches[prevIndex].segmentIndex, matches[prevIndex].time)
+    onJumpTo(matches[prevIndex].index, matches[prevIndex].time)
   }
 
   const handleReplaceAll = () => {

@@ -5,15 +5,15 @@ import { useDropzone, type FileRejection } from 'react-dropzone'
 import { useSession } from 'next-auth/react'
 import { FileAudio, AlertCircle, Check, Copy, Download, Loader2, X, PlayCircle, Layers, Sparkles, RefreshCw, ShieldCheck } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { formatUploadLimit, MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
-import { countTranscriptWords, getPlainTranscriptText, type TranscriptSegment } from '@/lib/transcript'
+import { formatFileSize, formatUploadLimit, MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { countTranscriptWords, getPlainTranscriptText, hasKhmerScript, type TranscriptSegment } from '@/lib/transcript'
 import { downloadTxt, downloadFile } from '@/lib/download'
 import { getTranscriptionRecovery, transcribeWithProgress, transcriptionRetryLabel, type TranscriptionRecovery } from '@/lib/transcribeClient'
 import { transcriptionStageLabels, updateTranscriptionActivity, type TranscriptionActivity } from '@/lib/transcriptionActivity'
 import MediaProgress from '@/components/processing/MediaProgress'
 import ReportErrorButton from '@/components/common/ReportErrorButton'
 import AdvancedOptionsDrawer from './AdvancedOptionsDrawer'
-import { useTranscriptStore } from '@/store/transcriptStore'
+import { useTranscriptStore, type BatchJob, type BatchJobStatus, type BatchTranscript } from '@/store/transcriptStore'
 import { getMediaBlob, saveMediaBlob } from '@/lib/mediaStorage'
 
 // Role-based batch limits: 30 for standard users, 100 for admins
@@ -33,30 +33,6 @@ function getWorkerPresets(fleetCount: number): number[] {
   return Array.from(new Set(presets)).sort((a, b) => a - b)
 }
 
-type BatchJobStatus = 'queued' | 'processing' | 'complete' | 'error'
-
-type BatchTranscript = {
-  id?: string
-  text: string
-  segments?: TranscriptSegment[]
-  language?: string
-  duration?: number
-  alreadySaved?: boolean
-  cacheId?: string
-}
-
-type BatchJob = {
-  id: string
-  file: File
-  status: BatchJobStatus
-  activity?: TranscriptionActivity
-  transcript?: BatchTranscript
-  error?: string
-  message?: string
-  recovery?: TranscriptionRecovery
-  assignedKeyIndex?: number
-}
-
 function createId() {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID()
@@ -74,12 +50,13 @@ export default function BatchUploadZone() {
   const isAdmin = session?.user?.role === 'admin'
   const maxBatchFiles = isAdmin ? ADMIN_BATCH_LIMIT : USER_BATCH_LIMIT
 
-  const [jobs, setJobs] = useState<BatchJob[]>([])
+  const jobs = useTranscriptStore((state) => state.batchJobs)
+  const setJobs = useTranscriptStore((state) => state.setBatchJobs)
   const [running, setRunning] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [totalFleetKeys, setTotalFleetKeys] = useState<number>(9)
   const [concurrency, setConcurrency] = useState<number>(DEFAULT_CONCURRENT_JOBS)
-  const savedRef = useRef<Set<string>>(new Set())
+  const savedRef = useRef<Set<string>>(new Set(jobs.filter((j) => j.status === 'complete' && j.transcript?.alreadySaved).map((j) => j.id)))
   const batchLock = useRef(false)
 
   // Detect total configured keys in the Gemini Fleet on mount
@@ -505,18 +482,19 @@ export default function BatchUploadZone() {
                       {job.file.name}
                     </p>
                     <p className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                      {(job.file.size / 1024 / 1024).toFixed(2)} MB
+                      {formatFileSize(job.file.size)}
                     </p>
                   </div>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">
                   <StatusBadge status={job.status} label={job.status === 'processing' && job.activity ? transcriptionStageLabels[job.activity.stage] : undefined} />
-                  {job.status === 'queued' && !running && (
+                  {job.status !== 'processing' && !running && (
                     <button
                       onClick={() => removeJob(job.id)}
                       className="rounded-full p-1.5 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 transition-colors cursor-pointer"
                       aria-label={`Remove ${job.file.name}`}
+                      title="Remove from queue"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -553,9 +531,14 @@ export default function BatchUploadZone() {
 
               {job.status === 'complete' && job.transcript && (
                 <div className="mt-3 flex flex-col gap-3 border-t border-slate-100/80 dark:border-slate-800 pt-3">
-                  <div className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-50/80 dark:bg-slate-900/80 p-3 text-xs leading-relaxed text-slate-700 dark:text-slate-300 font-normal">
-                    {getPlainTranscriptText(job.transcript.text || '', job.transcript.segments)}
-                  </div>
+                  {(() => {
+                    const plain = getPlainTranscriptText(job.transcript.text || '', job.transcript.segments)
+                    return (
+                      <div className={`max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-50/80 dark:bg-slate-900/80 p-3 text-xs text-slate-700 dark:text-slate-300 font-normal ${hasKhmerScript(plain) ? 'khmer-reading' : 'leading-relaxed'}`}>
+                        {plain}
+                      </div>
+                    )
+                  })()}
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleCopy(job)}
@@ -575,27 +558,29 @@ export default function BatchUploadZone() {
                       <Download className="h-3.5 w-3.5 text-slate-400" />
                       <span>TXT</span>
                     </button>
-                    <button
-                      onClick={() => {
-                        const store = useTranscriptStore.getState()
-                        store.setTranscriptWithAudio(
-                          {
-                            id: job.transcript?.id,
-                            text: job.transcript!.text,
-                            segments: job.transcript!.segments,
-                            language: job.transcript!.language,
-                            duration: job.transcript!.duration,
-                            source: job.file.name,
-                            kind: 'transcript',
-                            alreadySaved: true
-                          },
-                          null,
-                          job.file
-                        )
-                      }}
-                      className="flex items-center gap-1.5 rounded-lg border border-purple-200 dark:border-purple-800/80 bg-purple-50 dark:bg-purple-950/50 px-3 py-1.5 text-xs font-semibold text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/60 transition-colors cursor-pointer"
-                      title="Open in synchronized audio player & review panel"
-                    >
+                      <button
+                        disabled={running}
+                        onClick={() => {
+                          const store = useTranscriptStore.getState()
+                          store.setInputMode('batch')
+                          store.setTranscriptWithAudio(
+                            {
+                              id: job.transcript?.id,
+                              text: job.transcript!.text,
+                              segments: job.transcript!.segments,
+                              language: job.transcript!.language,
+                              duration: job.transcript!.duration,
+                              source: job.file.name,
+                              kind: 'transcript',
+                              alreadySaved: true
+                            },
+                            null,
+                            job.file
+                          )
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border border-purple-200 dark:border-purple-800/80 bg-purple-50 dark:bg-purple-950/50 px-3 py-1.5 text-xs font-semibold text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/60 disabled:opacity-40 transition-colors cursor-pointer"
+                        title={running ? 'Wait for the current batch to finish before opening in player' : 'Open in synchronized audio player & review panel'}
+                      >
                       <PlayCircle className="h-3.5 w-3.5 text-purple-600 dark:text-purple-400" />
                       <span>Review in Player</span>
                     </button>

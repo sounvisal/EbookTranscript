@@ -1,13 +1,14 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { Check, Copy, Download, Undo2, Redo2, Plus, MoreHorizontal, Type } from 'lucide-react'
+import { Check, Copy, Download, Undo2, Redo2, Plus, MoreHorizontal, Type, SlidersHorizontal } from 'lucide-react'
 import {
   downloadTxt,
   downloadTimestampedTxt,
   downloadMarkdown,
   downloadSrt,
   downloadVtt,
+  downloadJson,
   formatTimestampedText
 } from '@/lib/download'
 import type { TranscriptSegment } from '@/lib/transcript'
@@ -19,11 +20,13 @@ export type ReadingFontSize = 'sm' | 'base' | 'lg'
 type Props = {
   viewMode: 'paragraphs' | 'timestamps'
   setViewMode: (mode: 'paragraphs' | 'timestamps') => void
+  paragraphs: string[]
   segments: TranscriptSegment[]
   text: string
   sourceName: string
   language?: string
-  onSearchJump: (index: number, time: number) => void
+  onSearchQueryChange: (query: string) => void
+  onSearchJump: (index: number, time?: number) => void
   onSearchClear: () => void
   onReplaceAll: (find: string, replaceWith: string) => number
   onUndo: () => void
@@ -86,7 +89,8 @@ export default function TranscriptToolbar(props: Props) {
     { label: 'Text with timestamps (.txt)', download: downloadTimestampedTxt },
     { label: 'Markdown (.md)', download: downloadMarkdown },
     { label: 'Subtitles (.srt)', download: downloadSrt },
-    { label: 'Web captions (.vtt)', download: downloadVtt }
+    { label: 'Web captions (.vtt)', download: downloadVtt },
+    { label: 'Structured JSON (.json)', download: downloadJson }
   ]
 
   const handleCopyWithTimestamps = () => {
@@ -100,7 +104,7 @@ export default function TranscriptToolbar(props: Props) {
   }
 
   return (
-    <div className="border-b border-slate-200 p-2.5 dark:border-slate-800 sm:p-3 sm:px-5">
+    <div className="relative border-b border-slate-200 p-2.5 dark:border-slate-800 sm:p-3 sm:px-5">
       <div className="flex flex-wrap items-center gap-1.5">
         <div className="flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800" aria-label="Transcript view">
           {(['paragraphs', 'timestamps'] as const).map(mode => (
@@ -122,7 +126,10 @@ export default function TranscriptToolbar(props: Props) {
         </div>
 
         <TranscriptSearch
+          viewMode={props.viewMode}
+          paragraphs={props.paragraphs}
           segments={props.segments}
+          onQueryChange={props.onSearchQueryChange}
           onJumpTo={props.onSearchJump}
           onClear={props.onSearchClear}
           onReplaceAll={props.onReplaceAll}
@@ -206,24 +213,13 @@ export default function TranscriptToolbar(props: Props) {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={props.onReset}
-          aria-label="New transcription"
-          title="Start a new transcription"
-          className="hidden sm:inline-flex min-h-10 items-center gap-1 rounded-xl border border-slate-300 px-2.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
-        >
-          <Plus className="h-4 w-4" />
-          <span>New</span>
-        </button>
-
         <div ref={moreRef} className="relative">
           <button
             type="button"
             aria-expanded={moreOpen}
             aria-controls="transcript-more-menu"
             aria-label="More options"
-            title="More options"
+            title="Display & sync settings"
             onClick={() => {
               setExportOpen(false)
               setMoreOpen(open => !open)
@@ -263,6 +259,64 @@ export default function TranscriptToolbar(props: Props) {
                 </div>
               </div>
 
+              {props.viewMode === 'timestamps' && (
+                <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800 space-y-2 text-xs">
+                  <span className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-blue-500" /> Playback sync
+                  </span>
+                  <label className="flex min-h-7 items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={props.wordSync}
+                      disabled={!props.hasAudio}
+                      onChange={event => props.setWordSync(event.target.checked)}
+                    />
+                    <span className={!props.hasAudio ? 'text-slate-400' : ''}>Highlight words</span>
+                  </label>
+                  <label className="flex min-h-7 items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={props.follow}
+                      onChange={event => props.setFollow(event.target.checked)}
+                    />
+                    <span>Follow playback</span>
+                  </label>
+                  {props.hasAudio && (
+                    <p className="text-[11px] text-slate-500">
+                      {props.estimated ? 'Using estimated word timing.' : 'Using exact word timestamps.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {props.hasAudio && (
+                <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800 space-y-1.5">
+                  <label className="block text-xs font-medium">
+                    Highlight adjustment: {props.offset > 0 ? '+' : ''}{props.offset.toFixed(1)} s
+                    <input
+                      aria-label="Highlight timing adjustment"
+                      type="range"
+                      min="-2"
+                      max="2"
+                      step="0.1"
+                      value={props.offset}
+                      onChange={event => props.setOffset(Number(event.target.value))}
+                      className="mt-2 w-full"
+                    />
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Positive values advance highlighting. Negative values delay it. Audio playback is unchanged.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => props.setOffset(0)}
+                    className="min-h-7 text-xs underline cursor-pointer"
+                  >
+                    Reset timing adjustment
+                  </button>
+                </div>
+              )}
+
               <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800 space-y-2">
                 <button
                   type="button"
@@ -282,73 +336,22 @@ export default function TranscriptToolbar(props: Props) {
                   detectedLanguage={props.language}
                 />
               </div>
-
-              <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800 space-y-1.5">
-                <label className="block text-xs font-medium">
-                  Highlight adjustment: {props.offset > 0 ? '+' : ''}{props.offset.toFixed(1)} s
-                  <input
-                    aria-label="Highlight timing adjustment"
-                    type="range"
-                    min="-2"
-                    max="2"
-                    step="0.1"
-                    value={props.offset}
-                    onChange={event => props.setOffset(Number(event.target.value))}
-                    className="mt-2 w-full"
-                  />
-                </label>
-                <p className="text-[11px] text-slate-500">
-                  Positive values advance highlighting. Negative values delay it. Audio playback is unchanged.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => props.setOffset(0)}
-                  className="min-h-8 text-xs underline cursor-pointer"
-                >
-                  Reset timing adjustment
-                </button>
-              </div>
             </div>
           )}
         </div>
       </div>
 
-      {props.viewMode === 'timestamps' && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-100 pt-1 text-xs dark:border-slate-800 sm:mt-3 sm:gap-x-4 sm:pt-3">
-          <label className="flex min-h-8 items-center gap-2">
-            <input
-              type="checkbox"
-              checked={props.wordSync}
-              disabled={!props.hasAudio}
-              onChange={event => props.setWordSync(event.target.checked)}
-            />
-            Highlight words
-          </label>
-          <label className="flex min-h-8 items-center gap-2">
-            <input
-              type="checkbox"
-              checked={props.follow}
-              onChange={event => props.setFollow(event.target.checked)}
-            />
-            Follow playback
-          </label>
-          {(props.followPaused || !props.follow) && (
-            <button
-              type="button"
-              disabled={props.editing}
-              onClick={props.onReturn}
-              className="min-h-8 font-semibold text-blue-600 disabled:opacity-40 dark:text-blue-400 cursor-pointer"
-            >
-              Return to current sentence
-            </button>
-          )}
-          <span className="text-slate-500">
-            {!props.hasAudio
-              ? 'Attach original audio for synchronized highlighting'
-              : props.estimated
-              ? 'Estimated word timing'
-              : 'Word timestamps'}
-          </span>
+      {/* Floating return pill when auto-follow is paused (zero layout shift on scroll) */}
+      {props.viewMode === 'timestamps' && (props.followPaused || !props.follow) && (
+        <div className="pointer-events-none absolute inset-x-0 top-full z-20 flex justify-center pt-2">
+          <button
+            type="button"
+            disabled={props.editing}
+            onClick={props.onReturn}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-blue-200/90 bg-white/95 px-3.5 py-1.5 text-xs font-semibold text-blue-600 shadow-md backdrop-blur-md transition-colors hover:bg-blue-50 disabled:opacity-40 dark:border-blue-800/80 dark:bg-slate-900/95 dark:text-blue-400 dark:hover:bg-blue-950/60 cursor-pointer"
+          >
+            Return to current sentence
+          </button>
         </div>
       )}
     </div>

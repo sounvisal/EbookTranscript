@@ -15,6 +15,30 @@ type TranscriptResult = {
   cacheId?: string
 }
 
+export type BatchJobStatus = 'queued' | 'processing' | 'complete' | 'error'
+
+export type BatchTranscript = {
+  id?: string
+  text: string
+  segments?: TranscriptSegment[]
+  language?: string
+  duration?: number
+  alreadySaved?: boolean
+  cacheId?: string
+}
+
+export type BatchJob = {
+  id: string
+  file: File
+  status: BatchJobStatus
+  activity?: TranscriptionActivity
+  transcript?: BatchTranscript
+  error?: string
+  message?: string
+  recovery?: TranscriptionRecovery
+  assignedKeyIndex?: number
+}
+
 export type AdvancedOptions = {
   customVocabulary: string[]
   speakerDiarization: boolean
@@ -49,8 +73,11 @@ interface TranscriptState {
   audioBlob: Blob | null
   audioUrl: string | null
   customAudioUrl: string | null
+  batchJobs: BatchJob[]
 
   setAccountId: (accountId: string | null) => void
+  setBatchJobs: (updater: BatchJob[] | ((current: BatchJob[]) => BatchJob[])) => void
+  clearBatchJobs: () => void
   setFile: (file: File | null) => void
   setStatus: (status: 'idle' | 'uploading' | 'processing' | 'complete' | 'error') => void
   setTranscript: (transcript: TranscriptResult | null) => void
@@ -118,8 +145,18 @@ export const useTranscriptStore = create<TranscriptState>((set) => ({
   audioBlob: null,
   audioUrl: null,
   customAudioUrl: null,
+  batchJobs: [],
 
-  setAccountId: (accountId) => set({ accountId }),
+  setAccountId: (accountId) =>
+    set((state) => ({
+      accountId,
+      ...(state.accountId && state.accountId !== accountId ? { batchJobs: [] } : {})
+    })),
+  setBatchJobs: (updater) =>
+    set((state) => ({
+      batchJobs: typeof updater === 'function' ? updater(state.batchJobs) : updater
+    })),
+  clearBatchJobs: () => set({ batchJobs: [] }),
   setFile: (file) =>
     set((state) => {
       revokeAudioUrl(state.audioUrl)

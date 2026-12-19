@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import Link from 'next/link'
 import HeroSoundwaveVisualizer from '@/components/hero/HeroSoundwaveVisualizer'
+import { useTranscriptStore } from '@/store/transcriptStore'
 import { motion } from 'framer-motion'
 import {
   Sparkles,
@@ -78,6 +79,10 @@ export default function Home() {
         >
           <Link
             href="/transcribe"
+            onClick={() => {
+              const { status, resetAll } = useTranscriptStore.getState()
+              if (status === 'complete' || status === 'error') resetAll()
+            }}
             className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 px-6 py-3.5 text-sm font-bold text-white shadow-lg hover:from-blue-700 hover:to-indigo-700 transition-all active:scale-95 cursor-pointer"
           >
             <Sparkles className="h-4 w-4" />
