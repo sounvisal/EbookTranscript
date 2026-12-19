@@ -1,10 +1,12 @@
 'use client'
 
-import TranscriptToolbar from './TranscriptToolbar'
+import TranscriptToolbar, { type ReadingFontSize } from './TranscriptToolbar'
 import {
   buildDisplaySegments,
+  countTranscriptWords,
   formatTimestamp,
   getPlainTranscriptText,
+  hasKhmerScript,
   stripTimestampMarkers,
   type TranscriptSegment
 } from '@/lib/transcript'
@@ -115,7 +117,37 @@ export default function TranscriptPanel() {
       window.history.pushState(null, '', '/transcribe')
     }
   }
-  const [viewMode, setViewMode] = useState<'paragraphs' | 'timestamps'>('timestamps')
+  const [viewMode, setViewMode] = useState<'paragraphs' | 'timestamps'>(() => {
+    const isPlainTelegram =
+      transcript?.source === 'telegram-bot' &&
+      !file &&
+      !audioBlob &&
+      !storeAudioUrl &&
+      !customAudioUrl &&
+      !(transcript?.segments && transcript.segments.length > 1)
+    return isPlainTelegram ? 'paragraphs' : 'timestamps'
+  })
+  const [fontSize, setFontSizeState] = useState<ReadingFontSize>('base')
+  const [isRenamingTitle, setIsRenamingTitle] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const [savingTitle, setSavingTitle] = useState(false)
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('signal_reading_size')
+      if (saved === 'sm' || saved === 'base' || saved === 'lg') {
+        setFontSizeState(saved)
+      }
+    } catch {}
+  }, [])
+
+  const setFontSize = useCallback((size: ReadingFontSize) => {
+    setFontSizeState(size)
+    try {
+      localStorage.setItem('signal_reading_size', size)
+    } catch {}
+  }, [])
+
   const [wordSyncEnabled, setWordSyncEnabled] = useState(true)
   const [copied, setCopied] = useState(false)
   const hasSaved = useRef(false)
@@ -214,8 +246,22 @@ export default function TranscriptPanel() {
     setHighlightedSegmentIdx(null)
   }, [])
 
-  const sourceName = file ? file.name : (transcript?.source || 'Transcript')
-  const wordCount = liveText.split(/\s+/).filter(Boolean).length
+  const sourceName = transcript?.source || (file ? file.name : 'Transcript')
+  const wordCount = useMemo(() => countTranscriptWords(liveText), [liveText])
+  const isKhmerTranscript = useMemo(() => hasKhmerScript(liveText), [liveText])
+
+  const readingSizeClass =
+    fontSize === 'sm'
+      ? 'text-sm'
+      : fontSize === 'lg'
+      ? 'text-lg sm:text-xl'
+      : 'text-sm sm:text-base'
+  const paragraphSizeClass =
+    fontSize === 'sm'
+      ? 'text-sm'
+      : fontSize === 'lg'
+      ? 'text-lg sm:text-xl'
+      : 'text-base'
 
   // Paragraphs for Full Text view
   const paragraphs = useMemo(() => {
@@ -403,6 +449,72 @@ export default function TranscriptPanel() {
     setTimeout(() => setCopiedShareLink(false), 2000)
   }
 
+  const handleReplaceAll = useCallback((find: string, replaceWith: string): number => {
+    const trimmedFind = find.trim()
+    if (!trimmedFind) return 0
+    const escaped = trimmedFind.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(escaped, 'gi')
+
+    let totalReplacements = 0
+    const updatedSegments = liveSegments.map((seg) => {
+      let segHits = 0
+      const nextText = seg.text.replace(pattern, () => {
+        segHits += 1
+        return replaceWith
+      })
+      if (segHits === 0) return seg
+      totalReplacements += segHits
+      return { ...seg, text: nextText, words: undefined }
+    })
+
+    if (totalReplacements === 0) return 0
+
+    const updatedText = liveText.replace(pattern, replaceWith)
+    setHistoryState({ text: updatedText, segments: updatedSegments })
+    publishContent(updatedText, updatedSegments)
+    setSaveSuccessMessage(`Replaced ${totalReplacements} ${totalReplacements === 1 ? 'match' : 'matches'}`)
+    setTimeout(() => setSaveSuccessMessage(null), 2600)
+    void saveSnapshot({ text: updatedText, segments: updatedSegments })
+    return totalReplacements
+  }, [liveSegments, liveText, setHistoryState, publishContent, saveSnapshot])
+
+  const handleStartRenameTitle = () => {
+    if (!transcript?.id || !session) return
+    setTitleDraft(sourceName)
+    setIsRenamingTitle(true)
+  }
+
+  const handleSaveRenameTitle = async () => {
+    const trimmed = titleDraft.trim()
+    if (!trimmed || !transcript?.id || trimmed === sourceName) {
+      setIsRenamingTitle(false)
+      return
+    }
+    setSavingTitle(true)
+    try {
+      const response = await fetch('/api/history', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: transcript.id, filename: trimmed })
+      })
+      if (!response.ok) throw new Error('Unable to rename transcript')
+      const store = useTranscriptStore.getState()
+      if (store.transcript) {
+        store.setTranscript({ ...store.transcript, source: trimmed })
+      }
+      const slug = createTranscriptSlug(trimmed, transcript.id)
+      window.history.replaceState(null, '', '/transcribe/' + encodeURIComponent(slug))
+      setSaveSuccessMessage('Title updated')
+      setTimeout(() => setSaveSuccessMessage(null), 2000)
+    } catch {
+      setSaveSuccessMessage('Could not rename title')
+      setTimeout(() => setSaveSuccessMessage(null), 2500)
+    } finally {
+      setSavingTitle(false)
+      setIsRenamingTitle(false)
+    }
+  }
+
   const handleSaveSegment = async (idx: number, e?: React.MouseEvent) => {
     if (e) e.stopPropagation()
     const trimmed = editDraft.trim()
@@ -549,17 +661,69 @@ export default function TranscriptPanel() {
       <div className="border-b border-slate-200/60 bg-gradient-to-b from-white/90 to-slate-50/50 p-3.5 dark:border-slate-800 dark:from-slate-900/90 dark:to-slate-950/50 sm:flex sm:items-center sm:justify-between sm:p-7">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-            <span className="flex h-2 w-2 rounded-full bg-emerald-500 animate-ping" />
+            <span className="flex h-2 w-2 rounded-full bg-emerald-500" />
             <span className="flex items-center gap-1">
               <CheckCircle2 className="h-3.5 w-3.5" /> Transcription Finished
             </span>
           </div>
-          <h2 className="mt-1 truncate text-base font-bold tracking-tight text-slate-950 dark:text-white sm:mt-2 sm:text-2xl" title={sourceName}>
-            {sourceName}
-          </h2>
+          {isRenamingTitle ? (
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <input
+                type="text"
+                autoFocus
+                aria-label="Transcript title"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleSaveRenameTitle()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setIsRenamingTitle(false)
+                  }
+                }}
+                disabled={savingTitle}
+                className="min-w-0 flex-1 rounded-xl border border-blue-400 bg-white dark:bg-slate-900 px-3 py-1 text-sm sm:text-lg font-bold text-slate-950 dark:text-white outline-none focus:ring-2 focus:ring-blue-500/20"
+              />
+              <button
+                type="button"
+                disabled={savingTitle}
+                onClick={() => void handleSaveRenameTitle()}
+                className="rounded-xl bg-blue-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                disabled={savingTitle}
+                onClick={() => setIsRenamingTitle(false)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="mt-1 sm:mt-2 flex items-center gap-2 min-w-0">
+              <h2 className="truncate text-base font-bold tracking-tight text-slate-950 dark:text-white sm:text-2xl" title={sourceName}>
+                {sourceName}
+              </h2>
+              {transcript?.id && session && (
+                <button
+                  type="button"
+                  onClick={handleStartRenameTitle}
+                  aria-label="Rename transcript"
+                  title="Rename transcript title"
+                  className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
           <div className="mt-1.5 hidden flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400 sm:flex">
             <span className="rounded-md bg-white dark:bg-slate-800 px-2 py-0.5 ring-1 ring-slate-200/70 dark:ring-slate-700 font-mono text-slate-700 dark:text-slate-300">
-              {wordCount.toLocaleString()} words
+              {wordCount.toLocaleString()} {isKhmerTranscript ? 'words (est.)' : 'words'}
             </span>
             <span>·</span>
             <span>{liveText.length.toLocaleString()} characters</span>
@@ -596,17 +760,17 @@ export default function TranscriptPanel() {
             <button
               onClick={handleCopyShareLink}
               className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer"
-              title="Copy direct clean link to this transcript"
+              title="Copy link to this transcript (requires your account sign-in)"
             >
               {copiedShareLink ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-500" />
-                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Link Copied</span>
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Private Link Copied</span>
                 </>
               ) : (
                 <>
                   <Link2 className="h-3 w-3 text-slate-500" />
-                  <span>Copy Link</span>
+                  <span>Copy Private Link</span>
                 </>
               )}
             </button>
@@ -629,7 +793,7 @@ export default function TranscriptPanel() {
         </div>
       </div>
 
-      <div ref={scrollRef} tabIndex={0} aria-label="Transcript reading area" className="max-h-[72dvh] overflow-y-auto overscroll-contain sm:max-h-[85dvh]"
+      <div ref={scrollRef} tabIndex={0} aria-label="Transcript reading area" className="max-h-[80dvh] overflow-y-auto overscroll-contain sm:max-h-[86dvh]"
         onWheel={() => setFollowPaused(true)}
         onTouchMove={event => { if (!toolbarRef.current?.contains(event.target as Node)) setFollowPaused(true) }}
         onPointerDown={event => { if (event.target === event.currentTarget) setFollowPaused(true) }}
@@ -662,12 +826,14 @@ export default function TranscriptPanel() {
 
       <TranscriptToolbar viewMode={viewMode} setViewMode={setViewMode} segments={liveSegments} text={liveText}
         sourceName={sourceName} language={transcript?.language} onSearchJump={handleSearchJump} onSearchClear={handleSearchClear}
+        onReplaceAll={handleReplaceAll}
         onUndo={handleUndo} onRedo={handleRedo} canUndo={canUndo} canRedo={canRedo} copied={copied} onCopy={handleCopy} onReset={resetAll}
         wordSync={wordSyncEnabled} setWordSync={setWordSyncEnabled} follow={followPlayback}
         setFollow={enabled => { setFollowPlayback(enabled); setFollowPaused(false) }} followPaused={followPaused}
         onReturn={() => { setFollowPlayback(true); setFollowPaused(false); scrollToActive(true) }}
         editing={editingSegmentIdx !== null || editingParagraphIdx !== null} hasAudio={Boolean(audioUrl)}
-        estimated={timelines.some(item => item.estimated)} offset={syncOffset} setOffset={setSyncOffset} />
+        estimated={timelines.some(item => item.estimated)} offset={syncOffset} setOffset={setSyncOffset}
+        fontSize={fontSize} setFontSize={setFontSize} />
       </div>
 
       {/* Editorial Content Area with Word-by-Word Karaoke Highlighting & In-Line Editing */}
@@ -749,7 +915,7 @@ export default function TranscriptPanel() {
                         value={editDraft}
                         onChange={(e) => setEditDraft(e.target.value)}
                         onKeyDown={(e) => handleKeyDown(e, () => handleSaveParagraph(pIdx))}
-                        className="w-full resize-y rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-sm sm:text-base font-normal text-slate-900 dark:text-white leading-relaxed focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                        className={`w-full resize-y rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-sm sm:text-base font-normal text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 ${hasKhmerScript(editDraft) ? 'khmer-reading' : 'leading-relaxed'}`}
                         placeholder="Type corrected paragraph or speaker content..."
                       />
                       <div className="flex items-center justify-end gap-2">
@@ -799,7 +965,7 @@ export default function TranscriptPanel() {
                         <span className="text-[11px]">Edit</span>
                       </button>
                     </div>
-                    <p className="leading-8 whitespace-pre-wrap selection:bg-blue-100 dark:selection:bg-blue-900">
+                    <p className={`whitespace-pre-wrap selection:bg-blue-100 dark:selection:bg-blue-900 ${paragraphSizeClass} ${hasKhmerScript(paragraph) ? 'khmer-reading' : 'leading-8'}`}>
                       {speaker ? paraBody : paragraph}
                     </p>
                   </div>
@@ -841,7 +1007,7 @@ export default function TranscriptPanel() {
                           value={editDraft}
                           onChange={(e) => setEditDraft(e.target.value)}
                           onKeyDown={(e) => handleKeyDown(e, () => handleSaveSegment(segIdx))}
-                          className="w-full resize-y rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-sm sm:text-base font-normal text-slate-900 dark:text-white leading-relaxed focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                          className={`w-full resize-y rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-sm sm:text-base font-normal text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 ${hasKhmerScript(editDraft) ? 'khmer-reading' : 'leading-relaxed'}`}
                           placeholder="Type corrected segment text..."
                         />
                         <div className="flex items-center justify-end gap-2">
@@ -918,7 +1084,7 @@ export default function TranscriptPanel() {
                         </button>
                       </div>
 
-                      <p className="whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 text-sm sm:text-base">
+                      <p className={`whitespace-pre-wrap text-slate-800 dark:text-slate-200 ${readingSizeClass} ${hasKhmerScript(segment.text) ? 'khmer-reading' : 'leading-relaxed'}`}>
                         {tokens.map((token, tokenIdx) => {
                           if (token.start === undefined || token.end === undefined) return <span key={tokenIdx}>{token.text}</span>
                           const isThisWordActive = Boolean(audioUrl) && isSegmentActive && wordSyncEnabled && tokenIdx === activeTokenIndex

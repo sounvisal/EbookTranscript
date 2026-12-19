@@ -9,7 +9,8 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        body: ['var(--font-inter)', 'sans-serif'],
+        body: ['var(--font-inter)', 'var(--font-khmer)', 'sans-serif'],
+        khmer: ['var(--font-khmer)', 'var(--font-inter)', 'sans-serif'],
       },
     },
   },

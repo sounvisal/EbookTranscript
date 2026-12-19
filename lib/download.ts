@@ -1,6 +1,7 @@
 import {
   buildDisplaySegments,
   formatSrtTimestamp,
+  formatTimestamp,
   formatVttTimestamp,
   type TranscriptSegment
 } from './transcript'
@@ -17,8 +18,30 @@ export function downloadFile(content: string, filename: string, mimeType: string
   URL.revokeObjectURL(url)
 }
 
+export function formatTimestampedText(text: string, segments?: TranscriptSegment[]) {
+  const timedSegments = buildDisplaySegments(text, segments)
+  if (!timedSegments.length) return text
+  return timedSegments
+    .map((segment) => `[${formatTimestamp(segment.start)}] ${segment.text}`)
+    .join('\n\n')
+}
+
 export function downloadTxt(text: string, source: string = 'transcript') {
   downloadFile(text, `${source}.txt`, 'text/plain;charset=utf-8')
+}
+
+export function downloadTimestampedTxt(text: string, source: string = 'transcript', segments?: TranscriptSegment[]) {
+  downloadFile(formatTimestampedText(text, segments), `${source}-timestamps.txt`, 'text/plain;charset=utf-8')
+}
+
+export function downloadMarkdown(text: string, source: string = 'transcript', segments?: TranscriptSegment[]) {
+  const cleanTitle = source.replace(/\.[^./\\]+$/, '') || 'Transcript'
+  const timedSegments = buildDisplaySegments(text, segments)
+  const body = timedSegments.length > 0
+    ? timedSegments.map((segment) => `**[${formatTimestamp(segment.start)}]** ${segment.text}`).join('\n\n')
+    : text
+  const markdown = `# ${cleanTitle}\n\n${body}\n`
+  downloadFile(markdown, `${cleanTitle}.md`, 'text/markdown;charset=utf-8')
 }
 
 export function downloadSrt(text: string, source: string = 'transcript', segments?: TranscriptSegment[]) {

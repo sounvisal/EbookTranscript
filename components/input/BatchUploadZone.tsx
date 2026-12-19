@@ -1,12 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useDropzone } from 'react-dropzone'
+import { useDropzone, type FileRejection } from 'react-dropzone'
 import { useSession } from 'next-auth/react'
 import { FileAudio, AlertCircle, Check, Copy, Download, Loader2, X, PlayCircle, Layers, Sparkles, RefreshCw, ShieldCheck } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
-import { getPlainTranscriptText, type TranscriptSegment } from '@/lib/transcript'
+import { formatUploadLimit, MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { countTranscriptWords, getPlainTranscriptText, type TranscriptSegment } from '@/lib/transcript'
 import { downloadTxt, downloadFile } from '@/lib/download'
 import { getTranscriptionRecovery, transcribeWithProgress, transcriptionRetryLabel, type TranscriptionRecovery } from '@/lib/transcribeClient'
 import { transcriptionStageLabels, updateTranscriptionActivity, type TranscriptionActivity } from '@/lib/transcriptionActivity'
@@ -100,11 +100,20 @@ export default function BatchUploadZone() {
     setJobs((current) => current.map((job) => (job.id === id ? { ...job, ...patch } : job)))
   }, [])
 
+  const [dropWarning, setDropWarning] = useState<string | null>(null)
+
   const onDrop = useCallback((acceptedFiles: File[]) => {
     if (!acceptedFiles?.length) return
+    setDropWarning(null)
     setJobs((current) => {
       const remainingSlots = maxBatchFiles - current.length
-      if (remainingSlots <= 0) return current
+      if (remainingSlots <= 0) {
+        setDropWarning(`Batch queue is full (${maxBatchFiles} files max). Remove a file or finish this batch first.`)
+        return current
+      }
+      if (acceptedFiles.length > remainingSlots) {
+        setDropWarning(`Added ${remainingSlots} of ${acceptedFiles.length} files (limit: ${maxBatchFiles} per batch).`)
+      }
       const incoming = acceptedFiles.slice(0, remainingSlots).map((file) => ({
         id: createId(),
         file,
@@ -114,8 +123,33 @@ export default function BatchUploadZone() {
     })
   }, [maxBatchFiles])
 
+  const onDropRejected = useCallback((rejections: FileRejection[]) => {
+    if (!rejections.length) return
+    const limitLabel = formatUploadLimit(MAX_MEDIA_UPLOAD_MB)
+    const count = rejections.length
+    const first = rejections[0]
+    const tooLarge = first.errors.some((err) => err.code === 'file-too-large')
+    const badType = first.errors.some((err) => err.code === 'file-invalid-type')
+    if (tooLarge) {
+      setDropWarning(
+        count === 1
+          ? `"${first.file.name}" exceeds the ${limitLabel} file size limit.`
+          : `${count} files were skipped because they exceed the ${limitLabel} limit or are unsupported.`
+      )
+    } else if (badType) {
+      setDropWarning(
+        count === 1
+          ? `"${first.file.name}" is not a supported audio or video format.`
+          : `${count} unsupported files were skipped. Drop audio or video files (MP3, WAV, M4A, MP4, MOV, etc.).`
+      )
+    } else {
+      setDropWarning(first.errors[0]?.message || `${count} file(s) could not be added.`)
+    }
+  }, [])
+
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
+    onDropRejected,
     multiple: true,
     accept: {
       'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
@@ -152,7 +186,7 @@ export default function BatchUploadZone() {
           source: 'file',
           filename: job.file.name,
           duration: job.transcript?.duration || 0,
-          wordCount: plainText.split(/\s+/).filter(Boolean).length,
+          wordCount: countTranscriptWords(plainText),
           language: job.transcript?.language || 'auto'
         })
       })
@@ -329,7 +363,7 @@ export default function BatchUploadZone() {
           {isAdmin ? (
             <span className="flex items-center gap-1 rounded-full bg-purple-100 dark:bg-purple-950/80 border border-purple-300/60 dark:border-purple-800 px-2.5 py-0.5 text-[11px] font-bold text-purple-700 dark:text-purple-300 shadow-xs">
               <ShieldCheck className="h-3 w-3" />
-              <span>Admin Limit: 50</span>
+              <span>Admin Limit: {maxBatchFiles}</span>
             </span>
           ) : (
             <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-400">
@@ -341,9 +375,26 @@ export default function BatchUploadZone() {
           Drag and drop multiple audio or video files to transcribe in parallel
         </p>
         <p className="mt-3 text-[11px] font-medium text-slate-400 dark:text-slate-500">
-          Up to {MAX_MEDIA_UPLOAD_MB} MB per file · {concurrency} parallel streams
+          Up to {formatUploadLimit(MAX_MEDIA_UPLOAD_MB)} per file · {concurrency} parallel streams
         </p>
       </div>
+
+      {dropWarning && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="break-words">{dropWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDropWarning(null)}
+            aria-label="Dismiss warning"
+            className="rounded-lg p-1 text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {jobs.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-xs font-semibold text-slate-600 dark:text-slate-400">

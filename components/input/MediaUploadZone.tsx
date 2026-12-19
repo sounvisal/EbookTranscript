@@ -1,11 +1,11 @@
 'use client'
 
-import { useCallback } from 'react'
-import { useDropzone } from 'react-dropzone'
+import { useCallback, useState } from 'react'
+import { useDropzone, type FileRejection } from 'react-dropzone'
 import { FileAudio, AlertCircle, Sparkles, X, Music, Film, CheckCircle2, RefreshCw } from 'lucide-react'
 import { useTranscriptStore } from '@/store/transcriptStore'
 import { motion, AnimatePresence } from 'framer-motion'
-import { MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { formatFileSize, formatUploadLimit, MAX_MEDIA_UPLOAD_BYTES, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
 import { getMediaBlob, saveMediaBlob } from '@/lib/mediaStorage'
 import { getTranscriptionRecovery, transcribeWithProgress, transcriptionRetryLabel, type TranscriptionRecovery } from '@/lib/transcribeClient'
 import { updateTranscriptionActivity } from '@/lib/transcriptionActivity'
@@ -31,16 +31,34 @@ export default function MediaUploadZone() {
     advancedOptions
   } = useTranscriptStore()
 
+  const [dropWarning, setDropWarning] = useState<string | null>(null)
+
   const onDrop = useCallback((acceptedFiles: File[]) => {
     if (acceptedFiles?.length) {
       setFile(acceptedFiles[0])
       setErrorMessage(null)
+      setDropWarning(null)
       if (status === 'error') setStatus('idle')
     }
   }, [setErrorMessage, setFile, status, setStatus])
 
+  const onDropRejected = useCallback((rejections: FileRejection[]) => {
+    const first = rejections[0]
+    if (!first) return
+    const tooLarge = first.errors.some((err) => err.code === 'file-too-large')
+    const badType = first.errors.some((err) => err.code === 'file-invalid-type')
+    if (tooLarge) {
+      setDropWarning(`"${first.file.name}" exceeds the ${formatUploadLimit(MAX_MEDIA_UPLOAD_MB)} maximum file size.`)
+    } else if (badType) {
+      setDropWarning(`"${first.file.name}" is not a supported audio or video format (MP3, WAV, M4A, AAC, OGG, FLAC, MP4, MOV, WEBM, MKV).`)
+    } else {
+      setDropWarning(first.errors[0]?.message || `Could not accept "${first.file.name}".`)
+    }
+  }, [])
+
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
+    onDropRejected,
     accept: {
       'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
       'video/*': ['.mp4', '.webm', '.mov', '.m4v', '.avi', '.mkv']
@@ -119,6 +137,23 @@ export default function MediaUploadZone() {
 
   return (
     <div className="flex flex-col gap-6">
+      {dropWarning && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/90 dark:bg-rose-950/40 px-4 py-3 text-xs sm:text-sm text-rose-800 dark:text-rose-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span className="break-words">{dropWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDropWarning(null)}
+            aria-label="Dismiss warning"
+            className="rounded-lg p-1 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {status === 'error' && file && (
         <div role="alert" className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/90 dark:bg-amber-950/40 p-4 text-sm text-amber-900 dark:text-amber-200 backdrop-blur-md">
           <div className="flex items-center gap-3">
@@ -188,7 +223,7 @@ export default function MediaUploadZone() {
                 <span className="rounded-md bg-slate-100/90 dark:bg-slate-800 px-2 py-0.5 text-slate-600 dark:text-slate-300">MP4</span>
                 <span className="rounded-md bg-slate-100/90 dark:bg-slate-800 px-2 py-0.5 text-slate-600 dark:text-slate-300">WEBM</span>
                 <span className="rounded-md bg-slate-100/90 dark:bg-slate-800 px-2 py-0.5 text-slate-600 dark:text-slate-300">MOV</span>
-                <span className="text-slate-400 dark:text-slate-500">· up to {MAX_MEDIA_UPLOAD_MB} MB</span>
+                <span className="text-slate-400 dark:text-slate-500">· up to {formatUploadLimit(MAX_MEDIA_UPLOAD_MB)}</span>
               </div>
 
               {/* Instant Interactive Demo Sample Button */}
@@ -233,7 +268,7 @@ export default function MediaUploadZone() {
                   </p>
                   <div className="mt-1 flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
                     <span className="rounded-md bg-white dark:bg-slate-800 px-2 py-0.5 ring-1 ring-slate-200/80 dark:ring-slate-700 font-mono text-slate-700 dark:text-slate-300">
-                      {(file.size / 1024 / 1024).toFixed(2)} MB
+                      {formatFileSize(file.size)}
                     </span>
                     <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold">
                       <CheckCircle2 className="h-3.5 w-3.5" /> Ready for AI Analysis

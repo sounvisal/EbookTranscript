@@ -10,7 +10,7 @@ import RecentTranscriptions from '@/components/processing/RecentTranscriptions'
 import TranscriptPanel from '@/components/transcript/TranscriptPanel'
 import { useTranscriptStore } from '@/store/transcriptStore'
 import { getMediaBlob } from '@/lib/mediaStorage'
-import { MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
+import { formatUploadLimit, MAX_MEDIA_UPLOAD_MB } from '@/lib/uploadLimits'
 import { extractIdFromSlug } from '@/lib/transcriptSlug'
 import { loadDemoSample } from '@/lib/demoSample'
 import { AnimatePresence, motion } from 'framer-motion'
@@ -141,7 +141,7 @@ function TranscribeContent() {
             Transcription Studio
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Upload audio or video files, record live voice, or paste media links.
+            Upload single or batch audio and video files for fast, accurate Khmer & English transcription.
           </p>
         </div>
 
@@ -151,7 +151,7 @@ function TranscribeContent() {
             <Globe2 className="h-3.5 w-3.5 text-blue-500" /> Khmer & English
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
-            <Zap className="h-3.5 w-3.5 text-amber-500" /> Up to {MAX_MEDIA_UPLOAD_MB} MB
+            <Zap className="h-3.5 w-3.5 text-amber-500" /> Up to {formatUploadLimit(MAX_MEDIA_UPLOAD_MB)}
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100/90 dark:bg-slate-900/90 px-3 py-1 ring-1 ring-slate-200/60 dark:ring-slate-800 shadow-2xs">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> Private

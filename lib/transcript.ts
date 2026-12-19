@@ -48,8 +48,38 @@ const BARE_TIMESTAMP_PATTERN = new RegExp(
   'g'
 )
 
+export function hasKhmerScript(text?: string | null): boolean {
+  return Boolean(text && /[\u1780-\u17FF]/.test(text))
+}
+
+let khmerWordSegmenter: Intl.Segmenter | null | undefined
+
+export function countTranscriptWords(text?: string | null): number {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return 0
+
+  if (hasKhmerScript(trimmed) && typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    try {
+      if (khmerWordSegmenter === undefined) {
+        khmerWordSegmenter = new Intl.Segmenter('km', { granularity: 'word' })
+      }
+      if (khmerWordSegmenter) {
+        let count = 0
+        for (const segment of khmerWordSegmenter.segment(trimmed)) {
+          if (segment.isWordLike) count += 1
+        }
+        if (count > 0) return count
+      }
+    } catch {
+      khmerWordSegmenter = null
+    }
+  }
+
+  return trimmed.split(/\s+/).filter(Boolean).length
+}
+
 function countWords(text: string) {
-  return text.trim().split(/\s+/).filter(Boolean).length
+  return countTranscriptWords(text)
 }
 
 /**

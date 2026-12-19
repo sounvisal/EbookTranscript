@@ -120,7 +120,7 @@ export default function Home() {
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.25 }}
-          className="mt-6 flex items-center justify-center gap-4 text-xs font-medium text-slate-500 dark:text-slate-400"
+          className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-xs font-medium text-slate-500 dark:text-slate-400"
         >
           <a href="#welcome-guide" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
             Quick Guide ↓
@@ -236,7 +236,7 @@ export default function Home() {
                 Telegram Voice Transcriber
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Forward any voice note or video clip to @transcript_signal_bot and receive formatted transcripts & .SRT subtitle files right inside your chat.
+                Forward any voice note, audio track, or video clip to @transcript_signal_bot and receive clean, copy-ready transcripts synced straight to your Web History.
               </p>
             </div>
             <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800">
@@ -330,10 +330,10 @@ export default function Home() {
                 <FileAudio className="h-5 w-5 text-slate-400 group-hover:text-blue-500 transition-colors" />
               </div>
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Drop Media or Link
+                Drop Single or Batch Media
               </h3>
               <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Upload MP3, WAV, MP4, M4A, MOV files up to 2GB, record live speech directly in your browser, or paste YouTube, TikTok & Facebook URLs.
+                Upload MP3, WAV, MP4, M4A, MOV, or MKV files up to 2 GB — one clip at a time or in parallel batch queues with custom vocabulary hints.
               </p>
             </div>
             <div className="mt-6 pt-4 border-t border-slate-200/60 dark:border-slate-800 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -542,9 +542,9 @@ export default function Home() {
               </h2>
 
               <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
-                On your phone? Simply forward voice messages, audio tracks, or video notes to{' '}
+                On your phone? Simply forward voice messages, audio tracks, or video clips to{' '}
                 <strong className="text-white">@transcript_signal_bot</strong>.
-                Receive formatted transcripts, clickable timestamps, and .SRT subtitle files right inside your chat.
+                Receive clean copy-ready transcripts replied directly to each file and synced to your Web History for .SRT, .VTT, and .TXT export.
               </p>
 
               <div className="pt-2 flex flex-wrap items-center gap-4">
@@ -617,7 +617,7 @@ export default function Home() {
                       « អរគុណសម្រាប់ការទាក់ទងមក! Welcome to the meeting. We are reviewing the quarterly report today. »
                     </p>
                     <div className="pt-1.5 flex items-center gap-2 text-[10px] text-slate-400 border-t border-white/10">
-                      <span>📄 Download:</span>
+                      <span>⚡ Synced to Web History:</span>
                       <span className="text-blue-300 font-mono">.SRT</span>
                       <span>·</span>
                       <span className="text-blue-300 font-mono">.TXT</span>
@@ -664,7 +664,7 @@ export default function Home() {
             },
             {
               q: 'How does the Telegram bot companion work?',
-              a: 'Open @transcript_signal_bot in Telegram, tap Start, and forward any voice message, audio file, or video note. The bot transcribes it in real time and replies with formatted text, timestamps, and downloadable .SRT files right inside your chat.'
+              a: 'Open @transcript_signal_bot in Telegram, tap Start, and forward any voice message, audio file, or video clip. The bot replies directly to each media file with clean, copy-ready paragraphs and automatically syncs everything to your Web History for editing and .SRT/.VTT/.TXT export.'
             }
           ].map((item, idx) => (
             <div

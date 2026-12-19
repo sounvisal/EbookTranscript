@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/lib/auth'
-import { getPlainTranscriptText, serializeTranscriptForStorage } from '@/lib/transcript'
+import { countTranscriptWords, getPlainTranscriptText, serializeTranscriptForStorage } from '@/lib/transcript'
 import { getDatabaseCapabilities } from '@/lib/databaseCapabilities'
 
 // Explicit selection keeps existing history readable before additive migrations.
@@ -49,6 +49,7 @@ export async function GET(req: Request) {
     const requestedPage = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1)
     const searchQuery = searchParams.get('q')?.trim() || ''
     const languageFilter = searchParams.get('lang')?.trim() || ''
+    const sourceFilter = searchParams.get('source')?.trim().toLowerCase() || ''
 
     const where: any = { userId: session.user.id }
 
@@ -62,6 +63,12 @@ export async function GET(req: Request) {
 
     if (languageFilter && languageFilter !== 'all') {
       where.language = { equals: languageFilter, mode: 'insensitive' }
+    }
+
+    if (sourceFilter === 'telegram') {
+      where.source = { startsWith: 'telegram', mode: 'insensitive' }
+    } else if (sourceFilter === 'web') {
+      where.NOT = { source: { startsWith: 'telegram', mode: 'insensitive' } }
     }
 
     const total = await prisma.transcript.count({ where })
@@ -120,7 +127,7 @@ export async function POST(req: Request) {
 
     const cleanText = getPlainTranscriptText(text)
     const storedText = serializeTranscriptForStorage(text, segments)
-    const computedWordCount = wordCount || cleanText.split(/\s+/).filter(Boolean).length
+    const computedWordCount = wordCount || countTranscriptWords(cleanText)
     const computedDuration = (typeof duration === 'number' && Number.isFinite(duration) && duration > 0)
       ? duration
       : Math.max(1, Math.round(computedWordCount / 2.3))
@@ -223,27 +230,46 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: 'Unauthorized access' }, { status: 401 })
     }
 
-    const { id, text, segments } = await req.json()
-    if (!id || typeof text !== 'string' || (segments !== undefined && !Array.isArray(segments))) {
-      return NextResponse.json({ error: 'ID and text are required' }, { status: 400 })
+    const { id, text, segments, filename } = await req.json()
+    const hasTextUpdate = typeof text === 'string'
+    const hasFilenameUpdate = typeof filename === 'string' && filename.trim().length > 0
+
+    if (!id || (!hasTextUpdate && !hasFilenameUpdate) || (segments !== undefined && !Array.isArray(segments))) {
+      return NextResponse.json({ error: 'ID and text or filename are required' }, { status: 400 })
     }
 
-    const cleanText = getPlainTranscriptText(text)
-    const wordCount = cleanText.split(/\s+/).filter(Boolean).length
+    const updateData: Record<string, unknown> = {}
+    let cleanText: string | undefined
+    let wordCount: number | undefined
+
+    if (hasTextUpdate) {
+      cleanText = getPlainTranscriptText(text)
+      wordCount = countTranscriptWords(cleanText)
+      updateData.text = serializeTranscriptForStorage(text, segments)
+      updateData.wordCount = wordCount
+    }
+
+    if (hasFilenameUpdate) {
+      updateData.filename = filename.trim().slice(0, 180)
+    }
 
     const updated = await prisma.transcript.updateMany({
       where: { id, userId: session.user.id },
-      data: {
-        text: serializeTranscriptForStorage(text, segments),
-        wordCount
-      }
+      data: updateData
     })
 
     if (updated.count === 0) {
       return NextResponse.json({ error: 'Transcript not found or unauthorized' }, { status: 404 })
     }
 
-    return NextResponse.json({ success: true, text: cleanText, wordCount }, { status: 200 })
+    return NextResponse.json(
+      {
+        success: true,
+        ...(cleanText !== undefined ? { text: cleanText, wordCount } : {}),
+        ...(hasFilenameUpdate ? { filename: updateData.filename } : {})
+      },
+      { status: 200 }
+    )
   } catch (error) {
     console.error('Error updating transcript:', error)
     return NextResponse.json({ error: 'Failed to update transcript' }, { status: 500 })

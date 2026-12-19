@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  --font-sf: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  --font-sf: var(--font-inter), var(--font-khmer), -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   --apple-blue: #0071e3;
   --apple-blue-hover: #0077ed;
   --apple-indigo: #5856d6;
@@ -184,6 +184,12 @@ html.dark .apple-glass-subtle {
   backdrop-filter: blur(8px);
   border-radius: 1rem;
   padding: 0.25rem;
+}
+
+.khmer-reading {
+  font-family: var(--font-khmer), var(--font-inter), sans-serif;
+  line-height: 2.05;
+  letter-spacing: 0.005em;
 }
 
 /* Shimmer Progress Effect */
