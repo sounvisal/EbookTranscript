@@ -6,6 +6,8 @@ import {
   answerTelegramCallback,
   handleTelegramWelcome,
   handleTelegramTranscribeHelp,
+  handleTelegramModeCommand,
+  handleTelegramGlossaryCommand,
   handleTelegramStatsCommand,
   handleTelegramHealthCommand,
   handleTelegramKeysCommand,
@@ -207,6 +209,24 @@ export async function POST(req: Request) {
 
     // Immediately answer callback query to clear loading spinner on user device
     await answerTelegramCallback(callback.id)
+
+    if (rawAction.startsWith('khmer:')) {
+      const cbMsgId = callback.message?.message_id
+      if (rawAction === 'khmer:mode') {
+        await handleTelegramModeCommand(incomingChatId, '', cbMsgId)
+      } else if (rawAction === 'khmer:mode:accurate') {
+        await handleTelegramModeCommand(incomingChatId, 'accurate', cbMsgId)
+      } else if (rawAction === 'khmer:mode:fast') {
+        await handleTelegramModeCommand(incomingChatId, 'fast', cbMsgId)
+      } else if (rawAction === 'khmer:verify:toggle') {
+        await handleTelegramModeCommand(incomingChatId, 'verify', cbMsgId)
+      } else if (rawAction === 'khmer:clarity:toggle') {
+        await handleTelegramModeCommand(incomingChatId, 'clarity', cbMsgId)
+      } else if (rawAction === 'khmer:glossary') {
+        await handleTelegramGlossaryCommand(incomingChatId)
+      }
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
 
     switch (rawAction) {
       case 'transcribe':
@@ -466,10 +486,16 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, type: 'youtube_url' })
   }
 
-  // Match normalized commands
-  const cleanCmd = text.toLowerCase().replace(/^\//, '').split('@')[0].trim()
+  // Match normalized commands (preserve raw arguments after command for /mode and /glossary)
+  const firstToken = text.split(/\s+/)[0] || ''
+  const cleanCmd = firstToken.toLowerCase().replace(/^\//, '').split('@')[0].trim()
+  const cmdArgs = text.slice(firstToken.length).trim()
 
-  if (
+  if (cleanCmd === 'mode' || cleanCmd === 'accuracy') {
+    await handleTelegramModeCommand(incomingChatId, cmdArgs)
+  } else if (cleanCmd === 'glossary' || cleanCmd === 'vocab' || cleanCmd === 'dict') {
+    await handleTelegramGlossaryCommand(incomingChatId, cmdArgs)
+  } else if (
     text.includes('Audio Transcribe') ||
     cleanCmd === 'transcribe' ||
     cleanCmd === 'audio' ||

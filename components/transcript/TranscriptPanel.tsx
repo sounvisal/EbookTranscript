@@ -158,6 +158,7 @@ export default function TranscriptPanel() {
     return isPlainTelegram ? 'paragraphs' : 'timestamps'
   })
   const [fontSize, setFontSizeState] = useState<ReadingFontSize>('base')
+  const [isFixingKhmer, setIsFixingKhmer] = useState(false)
   const [isRenamingTitle, setIsRenamingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [savingTitle, setSavingTitle] = useState(false)
@@ -476,6 +477,60 @@ export default function TranscriptPanel() {
   }
 
   
+  const handleFixKhmer = async () => {
+    if (isFixingKhmer || !liveText.trim()) return
+    setIsFixingKhmer(true)
+    try {
+      const mediaFile = file || (audioBlob ? new File([audioBlob], `${sourceName}.mp3`, { type: audioBlob.type || 'audio/mpeg' }) : null)
+      let res: Response
+      if (mediaFile && mediaFile.size > 0 && mediaFile.size <= 10 * 1024 * 1024) {
+        const fd = new FormData()
+        fd.append('file', mediaFile, mediaFile.name)
+        fd.append('text', liveText)
+        fd.append('segments', JSON.stringify(liveSegments))
+        fd.append('customVocabulary', JSON.stringify(advancedOptions.customVocabulary || []))
+        fd.append('replacements', JSON.stringify(advancedOptions.replacements || []))
+        res = await fetch('/api/transcribe/khmer-fix', { method: 'POST', body: fd })
+      } else {
+        res = await fetch('/api/transcribe/khmer-fix', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: liveText,
+            segments: liveSegments,
+            customVocabulary: advancedOptions.customVocabulary || [],
+            replacements: advancedOptions.replacements || []
+          })
+        })
+      }
+
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.text) {
+        throw new Error(data?.error || 'Could not verify Khmer transcript.')
+      }
+
+      if (data.changed && data.text !== liveText) {
+        const updatedSegments = Array.isArray(data.segments) && data.segments.length ? data.segments : liveSegments
+        setHistoryState({ text: data.text, segments: updatedSegments })
+        publishContent(data.text, updatedSegments)
+        void saveSnapshot({ text: data.text, segments: updatedSegments })
+        setSaveSuccessMessage(
+          data.mode === 'audio-verified'
+            ? 'Fixed Khmer words (re-listened to audio)'
+            : 'Cleaned Khmer spelling & glossary'
+        )
+      } else {
+        setSaveSuccessMessage('Khmer text already looks clean')
+      }
+      setTimeout(() => setSaveSuccessMessage(null), 3200)
+    } catch (err: any) {
+      setSaveSuccessMessage(err?.message || 'Khmer verification failed')
+      setTimeout(() => setSaveSuccessMessage(null), 3200)
+    } finally {
+      setIsFixingKhmer(false)
+    }
+  }
+
   const handleCopyShareLink = () => {
     if (!transcript?.id) return
     const slug = createTranscriptSlug(transcript.source || file?.name, transcript.id)
@@ -798,6 +853,28 @@ export default function TranscriptPanel() {
             {saveStatus === 'error' && !draftDirty && <button type="button" onClick={() => saveSnapshot({ text: liveText, segments: liveSegments })} className="min-h-8 rounded-lg px-2 text-xs font-semibold text-red-700 underline dark:text-red-300 cursor-pointer">Retry save</button>}
             {saveSuccessMessage && <span className="text-xs text-slate-500" role="status">{saveSuccessMessage}</span>}
           </div>
+
+          {session && isKhmerTranscript && (
+            <button
+              type="button"
+              disabled={isFixingKhmer}
+              onClick={() => void handleFixKhmer()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200/90 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/50 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60 transition-colors shadow-2xs cursor-pointer"
+              title={file || audioBlob ? 'Re-listen to audio and fix misheard Khmer words & spelling' : 'Fix Khmer spelling, subscripts, and apply saved glossary'}
+            >
+              {isFixingKhmer ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>Fixing Khmer…</span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="h-3 w-3" />
+                  <span>Fix Khmer</span>
+                </>
+              )}
+            </button>
+          )}
 
           {transcript?.id && (
             <button

@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { TranscriptSegment } from '@/lib/transcript'
+import type { KhmerReplacementRule, TranscriptSegment } from '@/lib/transcript'
 import type { TranscriptionActivity } from '@/lib/transcriptionActivity'
 import type { TranscriptionRecovery } from '@/lib/transcribeClient'
 
@@ -41,8 +41,12 @@ export type BatchJob = {
 
 export type AdvancedOptions = {
   customVocabulary: string[]
+  replacements: KhmerReplacementRule[]
   speakerDiarization: boolean
   languagePreference: 'auto' | 'khmer' | 'english' | 'bilingual'
+  accuracyMode: 'fast' | 'accurate'
+  khmerVerifyPass: boolean
+  audioClarityFilter: boolean
   highSensitivity?: boolean
 }
 
@@ -95,8 +99,15 @@ interface TranscriptState {
   setCustomVocabulary: (vocab: string[]) => void
   addCustomTerm: (term: string) => void
   removeCustomTerm: (term: string) => void
+  setReplacements: (rules: KhmerReplacementRule[]) => void
+  addReplacementRule: (from: string, to: string) => void
+  removeReplacementRule: (from: string) => void
   setSpeakerDiarization: (enabled: boolean) => void
   setLanguagePreference: (pref: 'auto' | 'khmer' | 'english' | 'bilingual') => void
+  setAccuracyMode: (mode: 'fast' | 'accurate') => void
+  setKhmerVerifyPass: (enabled: boolean) => void
+  setAudioClarityFilter: (enabled: boolean) => void
+  hydrateAdvancedOptions: (patch: Partial<AdvancedOptions>) => void
   setHighSensitivity: (enabled: boolean) => void
   resetAdvancedOptions: () => void
   startListening: () => void
@@ -132,8 +143,12 @@ export const useTranscriptStore = create<TranscriptState>((set) => ({
   },
   advancedOptions: {
     customVocabulary: [],
+    replacements: [],
     speakerDiarization: false,
-    languagePreference: 'auto'
+    languagePreference: 'auto',
+    accuracyMode: 'accurate',
+    khmerVerifyPass: true,
+    audioClarityFilter: true
   },
   inputMode: 'upload',
   voiceMode: 'live',
@@ -217,6 +232,30 @@ export const useTranscriptStore = create<TranscriptState>((set) => ({
         customVocabulary: state.advancedOptions.customVocabulary.filter((t) => t !== term)
       }
     })),
+  setReplacements: (rules) =>
+    set((state) => ({
+      advancedOptions: { ...state.advancedOptions, replacements: rules }
+    })),
+  addReplacementRule: (from, to) =>
+    set((state) => {
+      const cleanFrom = from.trim()
+      const cleanTo = to.trim()
+      if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) return state
+      const filtered = state.advancedOptions.replacements.filter((r) => r.from !== cleanFrom)
+      return {
+        advancedOptions: {
+          ...state.advancedOptions,
+          replacements: [...filtered, { from: cleanFrom, to: cleanTo }]
+        }
+      }
+    }),
+  removeReplacementRule: (from) =>
+    set((state) => ({
+      advancedOptions: {
+        ...state.advancedOptions,
+        replacements: state.advancedOptions.replacements.filter((r) => r.from !== from)
+      }
+    })),
   setSpeakerDiarization: (enabled) =>
     set((state) => ({
       advancedOptions: { ...state.advancedOptions, speakerDiarization: enabled }
@@ -224,6 +263,27 @@ export const useTranscriptStore = create<TranscriptState>((set) => ({
   setLanguagePreference: (pref) =>
     set((state) => ({
       advancedOptions: { ...state.advancedOptions, languagePreference: pref }
+    })),
+  setAccuracyMode: (mode) =>
+    set((state) => ({
+      advancedOptions: { ...state.advancedOptions, accuracyMode: mode }
+    })),
+  setKhmerVerifyPass: (enabled) =>
+    set((state) => ({
+      advancedOptions: { ...state.advancedOptions, khmerVerifyPass: enabled }
+    })),
+  setAudioClarityFilter: (enabled) =>
+    set((state) => ({
+      advancedOptions: { ...state.advancedOptions, audioClarityFilter: enabled }
+    })),
+  hydrateAdvancedOptions: (patch) =>
+    set((state) => ({
+      advancedOptions: {
+        ...state.advancedOptions,
+        ...patch,
+        customVocabulary: patch.customVocabulary ?? state.advancedOptions.customVocabulary,
+        replacements: patch.replacements ?? state.advancedOptions.replacements
+      }
     })),
   setHighSensitivity: (enabled) =>
     set((state) => ({
@@ -233,8 +293,12 @@ export const useTranscriptStore = create<TranscriptState>((set) => ({
     set((state) => ({
       advancedOptions: {
         customVocabulary: [],
+        replacements: [],
         speakerDiarization: false,
         languagePreference: 'auto',
+        accuracyMode: 'accurate',
+        khmerVerifyPass: true,
+        audioClarityFilter: true,
         highSensitivity: false
       }
     })),

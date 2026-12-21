@@ -8,6 +8,8 @@ import { geminiKeyFingerprint } from '@/lib/uploadSession'
 import { getPlainTranscriptText, serializeTranscriptForStorage } from '@/lib/transcript'
 import { estimateTokens } from '@/lib/telemetry'
 import { classifyTranscriptionError, MODEL_NAME, transcribeUploadedMedia, type TranscribeOptions } from '@/lib/transcriptionPipeline'
+import { isUserAdmin } from '@/lib/auth'
+import { getKhmerPreferences, mergeKhmerReplacements, mergeKhmerVocabulary, resolveKhmerPrefsScope } from '@/lib/khmerPreferences'
 
 const TOPIC = 'transcript-jobs'
 export const JOB_LEASE_MS = 310_000
@@ -65,13 +67,28 @@ export async function runTranscriptionJob(jobId: string, retryBusyDelivery = tru
   let lastProgress = 0
   const providerFile = `files/${jobId}`
   try {
+    let jobOptions: TranscribeOptions = { ...((job.options ?? {}) as TranscribeOptions) }
+    try {
+      const userRow = await prisma.user.findUnique({ where: { id: job.userId }, select: { email: true, role: true } })
+      const isAdmin = Boolean(userRow && isUserAdmin(userRow.email, userRow.role))
+      const savedPrefs = await getKhmerPreferences(resolveKhmerPrefsScope({ userId: job.userId, isAdmin }))
+      jobOptions = {
+        ...jobOptions,
+        accuracyMode: jobOptions.accuracyMode ?? savedPrefs.accuracyMode,
+        khmerVerifyPass: jobOptions.khmerVerifyPass ?? savedPrefs.khmerVerifyPass,
+        audioClarityFilter: jobOptions.audioClarityFilter ?? savedPrefs.audioClarityFilter,
+        customVocabulary: mergeKhmerVocabulary(savedPrefs.customVocabulary, jobOptions.customVocabulary),
+        replacements: mergeKhmerReplacements(savedPrefs.replacements, jobOptions.replacements)
+      }
+    } catch {}
+
     const result = await transcribeUploadedMedia({
       fileUri: providerFile,
       mimeType: job.mimeType,
       displayName: job.fileName,
       sourceName: job.fileName,
       durationSeconds: job.duration ?? undefined,
-      options: (job.options ?? undefined) as TranscribeOptions | undefined,
+      options: jobOptions,
       keyIndex
     }, keys, (event) => {
       if (event.type !== 'progress' || event.progress < lastProgress + 5) return

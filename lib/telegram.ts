@@ -10,8 +10,16 @@ import { getOperationsSettings } from './operations'
 import { transcribeAudioBufferWithGemini } from './gemini'
 import { extractYouTubeMedia, extractYouTubeTranscript } from './youtube'
 import { getConfiguredKeys } from './geminiConfig'
-import { normalizeKhmerSpacing } from './transcript'
+import { cleanKhmerText, countTranscriptWords, normalizeKhmerSpacing } from './transcript'
 import { extractSpeechAudio } from './audio'
+import {
+  addKhmerReplacementRule,
+  addKhmerVocabularyTerm,
+  getKhmerPreferences,
+  removeKhmerGlossaryEntry,
+  resolveKhmerPrefsScope,
+  saveKhmerPreferences
+} from './khmerPreferences'
 
 
 type TelegramAlertParams = {
@@ -1142,12 +1150,172 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
 
   const inlineKeyboard = [
     [
+      { text: '🎯 Accuracy Mode', callback_data: 'khmer:mode' },
+      { text: '📖 Khmer Glossary', callback_data: 'khmer:glossary' }
+    ],
+    [
       { text: '🌐 Open Web App', url: 'https://ebook-transcript.vercel.app' },
       ...(isAdmin ? [{ text: '📊 Live Stats', callback_data: 'stats' }] : [])
     ]
   ]
 
   return sendTelegramResponse(chatId, message, inlineKeyboard, true)
+}
+
+export async function handleTelegramModeCommand(
+  chatId: string | number,
+  rawArgs: string = '',
+  messageId?: number
+): Promise<boolean> {
+  const isAdmin = isChatIdAdmin(chatId)
+  const scope = resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin })
+  const args = rawArgs.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  let feedback = ''
+
+  try {
+    const current = await getKhmerPreferences(scope)
+    if (args[0] === 'accurate' || args[0] === 'khmer' || args[0] === 'pro') {
+      await saveKhmerPreferences(scope, { accuracyMode: 'accurate' })
+      feedback = '✅ <b>Switched to Khmer Accurate Mode</b> (Full Gemini 2.5 Flash + audio verification).\n\n'
+    } else if (args[0] === 'fast' || args[0] === 'speed' || args[0] === 'lite') {
+      await saveKhmerPreferences(scope, { accuracyMode: 'fast' })
+      feedback = '⚡ <b>Switched to Fast Mode</b> (lowest-latency single-pass decoding).\n\n'
+    } else if (args[0] === 'verify') {
+      const nextVerify = args[1] === 'on' ? true : args[1] === 'off' ? false : !current.khmerVerifyPass
+      await saveKhmerPreferences(scope, { khmerVerifyPass: nextVerify })
+      feedback = nextVerify
+        ? '✅ <b>Audio-Grounded Khmer Verification: ON</b>\n\n'
+        : 'ℹ️ <b>Audio-Grounded Khmer Verification: OFF</b>\n\n'
+    } else if (args[0] === 'clarity') {
+      const nextClarity = args[1] === 'on' ? true : args[1] === 'off' ? false : !current.audioClarityFilter
+      await saveKhmerPreferences(scope, { audioClarityFilter: nextClarity })
+      feedback = nextClarity
+        ? '✅ <b>Voice Clarity Audio Filter: ON</b>\n\n'
+        : 'ℹ️ <b>Voice Clarity Audio Filter: OFF</b>\n\n'
+    }
+  } catch (err) {
+    console.error('[Telegram Mode Command] Failed to update preferences:', err)
+  }
+
+  const prefs = await getKhmerPreferences(scope)
+  const isAccurate = prefs.accuracyMode === 'accurate'
+
+  const message = [
+    `${feedback}🎯 <b>KHMER TRANSCRIPTION ACCURACY MODE</b>`,
+    '',
+    `<b>Mode:</b> ${isAccurate ? '🎯 <code>Khmer Accurate</code> (Full 2.5 Flash)' : '⚡ <code>Fast</code> (Flash-Lite)'}`,
+    `<b>Re-listen &amp; Verify Khmer:</b> ${prefs.khmerVerifyPass ? '✅ <code>ON</code>' : '⚪ <code>OFF</code>'}`,
+    `<b>Voice Clarity Filter:</b> ${prefs.audioClarityFilter ? '✅ <code>ON</code>' : '⚪ <code>OFF</code>'}`,
+    `<b>Saved Glossary:</b> <code>${prefs.customVocabulary.length} words</code> · <code>${prefs.replacements.length} auto-fix rules</code>`,
+    isAdmin ? '\n🔄 <i>Synced automatically with your Web App settings.</i>' : '',
+    '',
+    `💡 <i>Commands: <code>/mode accurate</code> · <code>/mode fast</code> · <code>/glossary</code></i>`
+  ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n')
+
+  const inlineKeyboard: Array<Array<TelegramInlineKeyboardButton>> = [
+    [
+      { text: isAccurate ? '✅ Khmer Accurate' : '🎯 Khmer Accurate', callback_data: 'khmer:mode:accurate' },
+      { text: !isAccurate ? '✅ Fast Mode' : '⚡ Fast Mode', callback_data: 'khmer:mode:fast' }
+    ],
+    [
+      { text: prefs.khmerVerifyPass ? '✅ Re-Listen Verify: ON' : '⚪ Re-Listen Verify: OFF', callback_data: 'khmer:verify:toggle' },
+      { text: prefs.audioClarityFilter ? '✅ Voice Clarity: ON' : '⚪ Voice Clarity: OFF', callback_data: 'khmer:clarity:toggle' }
+    ],
+    [
+      { text: '📖 Open Khmer Glossary', callback_data: 'khmer:glossary' }
+    ]
+  ]
+
+  if (messageId) {
+    const edited = await editTelegramMessage(chatId, messageId, message, inlineKeyboard)
+    if (edited) return true
+  }
+  return sendTelegramResponse(chatId, message, inlineKeyboard, false)
+}
+
+export async function handleTelegramGlossaryCommand(
+  chatId: string | number,
+  rawArgs: string = ''
+): Promise<boolean> {
+  const isAdmin = isChatIdAdmin(chatId)
+  const scope = resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin })
+  const trimmed = rawArgs.trim()
+  let feedback = ''
+
+  try {
+    if (trimmed) {
+      const spaceIdx = trimmed.search(/\s/)
+      const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase()
+      const rest = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+
+      if (sub === 'add' && rest) {
+        const terms = rest.split(',').map((t) => t.trim()).filter(Boolean)
+        for (const t of terms) {
+          await addKhmerVocabularyTerm(scope, t)
+        }
+        feedback = `✅ <b>Added to glossary:</b> <code>${escapeHtml(terms.join(', '))}</code>\n\n`
+      } else if ((sub === 'fix' || sub === 'replace') && rest) {
+        const match = rest.match(/^(.+?)\s*(?:=>|->|→|=)\s*(.+)$/)
+        if (match) {
+          const from = match[1].trim()
+          const to = match[2].trim()
+          await addKhmerReplacementRule(scope, from, to)
+          feedback = `✅ <b>Saved auto-fix rule:</b> <code>${escapeHtml(from)}</code> → <code>${escapeHtml(to)}</code>\n\n`
+        } else {
+          feedback = `⚠️ <b>Format:</b> <code>/glossary fix wrong_word =&gt; correct_word</code>\n\n`
+        }
+      } else if ((sub === 'remove' || sub === 'del' || sub === 'delete') && rest) {
+        const { removed } = await removeKhmerGlossaryEntry(scope, rest)
+        feedback = removed
+          ? `🗑️ <b>Removed:</b> <code>${escapeHtml(rest)}</code>\n\n`
+          : `⚠️ <code>${escapeHtml(rest)}</code> was not found in your glossary.\n\n`
+      } else if (sub === 'clear') {
+        await saveKhmerPreferences(scope, { customVocabulary: [], replacements: [] })
+        feedback = `🗑️ <b>Cleared your saved glossary &amp; auto-fix rules.</b>\n\n`
+      } else {
+        feedback = `⚠️ <b>Unknown option.</b> See usage below:\n\n`
+      }
+    }
+  } catch (err) {
+    feedback = `⚠️ <b>Could not update glossary:</b> <code>${escapeHtml(err instanceof Error ? err.message : String(err))}</code>\n\n`
+  }
+
+  const prefs = await getKhmerPreferences(scope)
+  const vocabBlock = prefs.customVocabulary.length > 0
+    ? prefs.customVocabulary.slice(0, 25).map((w) => `• <code>${escapeHtml(w)}</code>`).join('\n')
+    : '<i>None yet.</i>'
+  const rulesBlock = prefs.replacements.length > 0
+    ? prefs.replacements.slice(0, 25).map((r) => `• <code>${escapeHtml(r.from)}</code> → <code>${escapeHtml(r.to)}</code>`).join('\n')
+    : '<i>None yet.</i>'
+
+  const message = [
+    `${feedback}📖 <b>SAVED KHMER GLOSSARY &amp; AUTO-FIX RULES</b>`,
+    isAdmin ? '🔄 <i>Synced automatically with your Web App.</i>' : '',
+    '',
+    `<b>Vocabulary Hints (${prefs.customVocabulary.length}):</b>`,
+    vocabBlock,
+    '',
+    `<b>Auto-Replace Rules (${prefs.replacements.length}):</b>`,
+    rulesBlock,
+    '',
+    `<b>Commands:</b>`,
+    `• <code>/glossary add រតនគិរី, ឦសាន</code>`,
+    `• <code>/glossary fix បាយប្រែ =&gt; បាក់បែក</code>`,
+    `• <code>/glossary remove បាយប្រែ</code>`,
+    `• <code>/glossary clear</code>`
+  ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n')
+
+  return sendTelegramResponse(
+    chatId,
+    message,
+    [
+      [
+        { text: '🎯 Accuracy Mode', callback_data: 'khmer:mode' },
+        { text: '🌐 Web Options', url: 'https://ebook-transcript.vercel.app/transcribe' }
+      ]
+    ],
+    false
+  )
 }
 
 export async function handleTelegramWelcome(chatId: string | number): Promise<boolean> {
@@ -1850,11 +2018,14 @@ export async function handleTelegramAudioUpload(params: {
   const apiBase = getTelegramApiBase()
   void sendTelegramChatAction(params.chatId, 'typing')
 
-  // Run DB user lookup in the background during download + transcription (never blocks start or delivery)
+  // Run DB user lookup & Khmer preferences lookup in the background during download (never blocks start or delivery)
   const dbUserPromise = getOrCreateTelegramUser(params.sender || { id: params.chatId }).catch((err) => {
     console.error('[Telegram Audio Handler] Failed to get/create user:', err)
     return null
   })
+  const khmerPrefsPromise = getKhmerPreferences(
+    resolveKhmerPrefsScope({ telegramChatId: params.chatId, isAdmin: isChatIdAdmin(params.chatId) })
+  )
 
   let loadingMsgId: number | undefined
   const loadingPromise = sendTelegramMessage(
@@ -1915,16 +2086,19 @@ export async function handleTelegramAudioUpload(params: {
       return false
     }
 
-    // 5b. Strip video tracks / compress oversized audio into lightweight mono MP3 (~10-20x smaller & faster)
+    // 5b. Strip video tracks / compress oversized audio / apply gentle voice clarity filter in Accurate Mode
+    const khmerPrefs = await khmerPrefsPromise
+    const useClarityFilter = khmerPrefs.accuracyMode === 'accurate' && khmerPrefs.audioClarityFilter
     let uploadBuffer: Buffer = rawBuffer
     let uploadMimeType = mimeType
     let uploadFileName = fileName
     let extractedDuration = 0
-    if (mimeType.startsWith('video/') || rawBuffer.byteLength > 8 * 1024 * 1024) {
+    if (mimeType.startsWith('video/') || rawBuffer.byteLength > 8 * 1024 * 1024 || useClarityFilter) {
       const extracted = await extractSpeechAudio({
         buffer: rawBuffer,
         mimeType,
-        displayName: fileName
+        displayName: fileName,
+        enhanceSpeechClarity: useClarityFilter
       })
       uploadBuffer = extracted.buffer
       uploadMimeType = extracted.mimeType
@@ -1945,7 +2119,11 @@ export async function handleTelegramAudioUpload(params: {
       {
         preferredKeyIndex,
         durationSeconds: params.durationSeconds || extractedDuration || undefined,
-        maxTotalMs: remainingBudgetMs
+        maxTotalMs: remainingBudgetMs,
+        accuracyMode: khmerPrefs.accuracyMode,
+        khmerVerifyPass: khmerPrefs.khmerVerifyPass,
+        customVocabulary: khmerPrefs.customVocabulary,
+        replacements: khmerPrefs.replacements
       }
     )
 
@@ -1963,9 +2141,9 @@ export async function handleTelegramAudioUpload(params: {
       return true
     }
 
-    // 7. Format clean readable paragraphs and deliver IMMEDIATELY while saving to DB & deleting loading message in parallel
-    const formattedText = formatCleanParagraphs(text)
-    const wordCount = formattedText.trim().split(/\s+/).filter(Boolean).length
+    // 7. Clean Khmer orthography/glossary, format clean paragraphs, and deliver IMMEDIATELY
+    const formattedText = formatCleanParagraphs(cleanKhmerText(text, khmerPrefs.replacements))
+    const wordCount = countTranscriptWords(formattedText)
     const durationSeconds = params.durationSeconds || extractedDuration || Math.max(1, Math.round(rawBuffer.length / 16000))
     const actualKeyIndex = typeof keyIndex === 'number' ? keyIndex : preferredKeyIndex
     const ext = fileName.split('.').pop()?.toLowerCase() || 'audio'
@@ -2082,7 +2260,11 @@ export async function handleTelegramYouTubeLink(params: {
   await sendTelegramChatAction(params.chatId, 'typing')
 
   const jobStartedAt = Date.now()
+  const khmerPrefsPromise = getKhmerPreferences(
+    resolveKhmerPrefsScope({ telegramChatId: params.chatId, isAdmin: isChatIdAdmin(params.chatId) })
+  )
   try {
+    const khmerPrefs = await khmerPrefsPromise
     let text = ''
     let language = 'auto'
     let model = 'YouTube Subtitles (Direct)'
@@ -2121,7 +2303,11 @@ export async function handleTelegramYouTubeLink(params: {
         {
           preferredKeyIndex,
           durationSeconds,
-          maxTotalMs: remainingBudgetMs
+          maxTotalMs: remainingBudgetMs,
+          accuracyMode: khmerPrefs.accuracyMode,
+          khmerVerifyPass: khmerPrefs.khmerVerifyPass,
+          customVocabulary: khmerPrefs.customVocabulary,
+          replacements: khmerPrefs.replacements
         }
       )
       text = geminiResult.text
@@ -2142,7 +2328,7 @@ export async function handleTelegramYouTubeLink(params: {
     }
 
     // Calculate metrics, format clean readable paragraphs, and save to Database
-    const formattedText = formatCleanParagraphs(text)
+    const formattedText = formatCleanParagraphs(cleanKhmerText(text, khmerPrefs.replacements))
     const wordCount = formattedText.trim().split(/\s+/).filter(Boolean).length
     if (!durationSeconds) {
       durationSeconds = Math.max(1, Math.round(wordCount / 2.5))

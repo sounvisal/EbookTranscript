@@ -137,6 +137,7 @@ export async function extractSpeechAudio(input: {
   buffer: Buffer
   mimeType: string
   displayName: string
+  enhanceSpeechClarity?: boolean
 }): Promise<ExtractedAudio> {
   const fallback: ExtractedAudio = {
     buffer: input.buffer,
@@ -160,21 +161,22 @@ export async function extractSpeechAudio(input: {
 
     // Note: we use the default (info) log level rather than "error" so ffmpeg
     // prints the input Duration line, which we parse for real progress reporting.
-    const { durationSeconds } = await runFfmpeg(
-      [
-        '-hide_banner',
-        '-i', inputPath,
-        '-vn', // drop any video track
-        '-ac', String(TARGET_CHANNELS),
-        '-ar', String(TARGET_SAMPLE_RATE),
-        '-c:a', TARGET_CODEC,
-        '-b:a', TARGET_BITRATE,
-        '-f', TARGET_FORMAT,
-        '-y',
-        outputPath
-      ],
-      EXTRACTION_TIMEOUT_MS
-    )
+    const ffmpegArgs = [
+      '-hide_banner',
+      '-i', inputPath,
+      '-vn', // drop any video track
+      ...(input.enhanceSpeechClarity
+        ? ['-af', 'highpass=f=80,lowpass=f=8500,dynaudnorm=f=150:g=11:m=6']
+        : []),
+      '-ac', String(TARGET_CHANNELS),
+      '-ar', String(TARGET_SAMPLE_RATE),
+      '-c:a', TARGET_CODEC,
+      '-b:a', TARGET_BITRATE,
+      '-f', TARGET_FORMAT,
+      '-y',
+      outputPath
+    ]
+    const { durationSeconds } = await runFfmpeg(ffmpegArgs, EXTRACTION_TIMEOUT_MS)
 
     const audioBuffer = await readFile(outputPath)
 

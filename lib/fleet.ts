@@ -235,7 +235,10 @@ export function getKeyHealthSnapshot(): KeyHealthRecord[] {
  * - If a model starts returning 503, it is quarantined for 10 minutes so
  *   no user requests are slowed down by retry delays.
  */
-export function getOptimalModelOrder(durationSeconds?: number): string[] {
+export function getOptimalModelOrder(
+  durationSeconds?: number,
+  options?: { preferAccuracy?: boolean }
+): string[] {
   const allModels = getConfiguredModels()
   const now = Date.now()
 
@@ -266,6 +269,28 @@ export function getOptimalModelOrder(durationSeconds?: number): string[] {
     ...healthyWithHistory.map((m) => m.model),
     ...healthyNoHistory
   ]
+
+  const isLiteModel = (name: string) => name.toLowerCase().includes('lite')
+
+  // In Accurate / Khmer mode, always prioritize full (non-lite) Flash models ahead of -lite models
+  // so faster -lite models do not hijack Khmer audio accuracy, keeping -lite as fast 503/429 fallback.
+  if (options?.preferAccuracy) {
+    const prioritizeFull = (list: string[]) => {
+      const full = list.filter((m) => !isLiteModel(m))
+      const lite = list.filter((m) => isLiteModel(m))
+      // Prefer gemini-2.5-flash first among full models for proven multimodal Khmer stability
+      full.sort((a, b) => {
+        const aPrimary = a === 'gemini-2.5-flash' ? 1 : 0
+        const bPrimary = b === 'gemini-2.5-flash' ? 1 : 0
+        return bPrimary - aPrimary
+      })
+      return [...full, ...lite]
+    }
+    return [
+      ...prioritizeFull(unquarantined),
+      ...prioritizeFull(quarantinedModels.map((m) => m.model))
+    ]
+  }
 
   // For long recordings (>= 90s), prioritize models with superior sustained long-audio attention
   // (Gemini 2.5 Flash) ahead of lightweight sub-minute models to prevent premature cutoff

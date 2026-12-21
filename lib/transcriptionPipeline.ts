@@ -7,19 +7,31 @@ import {
   GEMINI_FILE_STATE_FAILED,
   getGeminiFile,
   streamGeminiTranscript,
-  uploadGeminiFile
+  uploadGeminiFile,
+  verifyKhmerSegmentsWithAudio
 } from '@/lib/gemini'
 import {
   checkTranscriptIncompleteness,
+  cleanKhmerText,
   extractTimestampedSegments,
   getPlainTranscriptText,
+  hasKhmerScript,
   mergeContinuationSegments,
   normalizeKhmerSpacing,
   normalizeTranscriptSegments,
   parseStructuredTranscriptText,
   parseTimestampToSeconds,
+  type KhmerReplacementRule,
   type TranscriptSegment
 } from '@/lib/transcript'
+import { isUserAdmin } from '@/lib/auth'
+import {
+  getKhmerPreferences,
+  mergeKhmerReplacements,
+  mergeKhmerVocabulary,
+  resolveKhmerPrefsScope,
+  type AccuracyMode
+} from '@/lib/khmerPreferences'
 import { getConfiguredModels } from '@/lib/geminiConfig'
 import { geminiKeyFingerprint, readUploadToken } from '@/lib/uploadSession'
 import { MAX_INLINE_UPLOAD_BYTES } from '@/lib/uploadLimits'
@@ -51,8 +63,12 @@ const MAX_PARALLEL_CHUNKS = 3
 
 export type TranscribeOptions = {
   customVocabulary?: string[]
+  replacements?: KhmerReplacementRule[]
   speakerDiarization?: boolean
   languagePreference?: 'auto' | 'khmer' | 'english' | 'bilingual'
+  accuracyMode?: AccuracyMode
+  khmerVerifyPass?: boolean
+  audioClarityFilter?: boolean
   highSensitivity?: boolean
 }
 
@@ -398,7 +414,7 @@ const BASE_TRANSCRIPTION_PROMPT = [
   'Listen carefully to the entire media from the very beginning (0:00) to the absolute end.',
   '1. CRITICAL OPENING (0:00 - 0:05) FIRST SENTENCE ACCURACY: You MUST begin transcribing from the absolute first fraction of a second (0:00.0). Social media and viral videos (TikTok, Snaptik, Reels, Shorts) frequently begin immediately with an opening spoken hook or fast introductory narration right from 0:00, often accompanied by loud intro music, sound effects, or beats. You MUST NOT skip, drop, or delay transcribing the opening words or first sentence. Transcribe all spoken words right from 0:00 verbatim as your first segment.',
   '2. AUTOMATIC LANGUAGE DETECTION: Automatically detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".',
-  '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
+  '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in standard native script (Chuon Nath / standard modern Khmer orthography). Pay close attention to Khmer consonants, subscripts (ជើង), vowels, and phonetic homophones so words match the real spoken meaning (e.g. distinguish អ្នក vs នាក់, វាកំពុង vs វាំពុង, រារាំង vs ជារាំង, បន្លឺ vs បើលឺ, ឦសាន vs អេសាន, អប្បបរមា vs អបបរមា, ព្រលឹម vs ប្រលឹម, សង់ទីម៉ែត្រ vs សីទីម៉ែត្រ). Never produce invalid doubled subscripts. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
   '4. HIGH-SENSITIVITY ACOUSTIC EXTRACTION: Listen with maximum sensitivity to all audio channels. Even if the voice is quiet, muffled, whispered, speaking fast, singing, chanting, talking over an intro, or partially masked by background music, sound effects, beats, or ambient noise, you MUST detect and transcribe all spoken words verbatim.',
   '5. COMPLETE RECORDING CONTINUITY & VIRAL VIDEO HOOKS: Transcribe the entire duration verbatim from start to finish without stopping. Viral social media videos frequently begin with a 1-sentence opening hook, followed by a dramatic sound effect, laugh track, musical break, or scene transition, after which the narration continues. You MUST NOT STOP after the opening hook sentence. Keep listening past all pauses, music stingers, and sound effects all the way to the absolute end of the media.',
   '6. COMPILATIONS, COUNTDOWNS & MULTI-SCENE CONTINUITY: For countdowns and list videos (e.g. "Number 10" or "Number 9" down to "Number 1"), you MUST transcribe every single entry all the way through the final #1 reveal and outro conclusion. Never stop early at an intermediate number like #2 or #3. There are often 5-15 second transition pauses, action clips, or music between list numbers; continue listening past any pauses and transcribe all speech to the absolute end of the media.',
@@ -433,7 +449,7 @@ function buildTranscriptionPrompt(options?: TranscribeOptions): string {
     'Listen carefully to the entire media from the very beginning (0:00) to the absolute end.',
     '1. CRITICAL OPENING (0:00 - 0:05) FIRST SENTENCE ACCURACY: You MUST begin transcribing from the absolute first fraction of a second (0:00.0). Social media and viral videos (TikTok, Snaptik, Reels, Shorts) frequently begin immediately with an opening spoken hook or fast introductory narration right from 0:00, often accompanied by loud intro music, sound effects, or beats. You MUST NOT skip, drop, or delay transcribing the opening words or first sentence. Transcribe all spoken words right from 0:00 verbatim as your first segment.',
     langInstruction,
-    '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
+    '3. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in standard native script (Chuon Nath / standard modern Khmer orthography). Pay close attention to Khmer consonants, subscripts (ជើង), vowels, and phonetic homophones so words match the real spoken meaning (e.g. distinguish អ្នក vs នាក់, វាកំពុង vs វាំពុង, រារាំង vs ជារាំង, បន្លឺ vs បើលឺ, ឦសាន vs អេសាន, អប្បបរមា vs អបបរមា, ព្រលឹម vs ប្រលឹម, សង់ទីម៉ែត្រ vs សីទីម៉ែត្រ). Never produce invalid doubled subscripts. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase breaks, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
     '4. HIGH-SENSITIVITY ACOUSTIC EXTRACTION: Listen with maximum sensitivity to all audio channels. Even if the voice is quiet, muffled, whispered, speaking fast, singing, chanting, talking over an intro, or partially masked by background music, sound effects, beats, or ambient noise, you MUST detect and transcribe all spoken words verbatim.',
     '5. COMPLETE RECORDING CONTINUITY & VIRAL VIDEO HOOKS: Transcribe the entire duration verbatim from start to finish without stopping. Viral social media videos frequently begin with a 1-sentence opening hook, followed by a dramatic sound effect, laugh track, musical break, or scene transition, after which the narration continues. You MUST NOT STOP after the opening hook sentence. Keep listening past all pauses, music stingers, and sound effects all the way to the absolute end of the media.',
     '6. COMPILATIONS, COUNTDOWNS & MULTI-SCENE CONTINUITY: For countdowns and list videos (e.g. "Number 10" or "Number 9" down to "Number 1"), you MUST transcribe every single entry all the way through the final #1 reveal and outro conclusion. Never stop early at an intermediate number like #2 or #3. There are often 5-15 second transition pauses, action clips, or music between list numbers; continue listening past any pauses and transcribe all speech to the absolute end of the media.',
@@ -502,9 +518,9 @@ export function classifyTranscriptionError(error: unknown) {
 // Self-Healing Fleet Model Order:
 // Dynamically orders models so that fast, healthy models are prioritized.
 // Quarantines models experiencing 503 high demand or 429 rate limits until their cooldown passes.
-async function getGeminiModels(durationSeconds?: number): Promise<string[]> {
+async function getGeminiModels(durationSeconds?: number, preferAccuracy = false): Promise<string[]> {
   const { model } = await getOperationsSettings()
-  return model === 'auto' ? getOptimalModelOrder(durationSeconds) : [model]
+  return model === 'auto' ? getOptimalModelOrder(durationSeconds, { preferAccuracy }) : [model]
 }
 
 function buildMockResult(): TranscriptResultPayload {
@@ -636,7 +652,8 @@ async function transcribeWithKey(
   models: string[],
   emit: (event: ProgressEvent) => void,
   promptText: string = TRANSCRIPTION_PROMPT,
-  keyIndex: number = 0
+  keyIndex: number = 0,
+  options?: TranscribeOptions
 ): Promise<TranscriptResultPayload> {
   let serverUploadedFileName = ''
 
@@ -723,7 +740,11 @@ async function transcribeWithKey(
     emit({ type: 'status', phase: 'processing', duration: totalDuration })
 
     // For long media (>= 90s), re-order models using duration-aware fleet order so long-context models lead
-    const activeModels = totalDuration >= 90 ? await getGeminiModels(totalDuration) : models
+    const preferAccuracy =
+      options?.accuracyMode !== 'fast' ||
+      options?.languagePreference === 'khmer' ||
+      options?.languagePreference === 'bilingual'
+    const activeModels = totalDuration >= 90 ? await getGeminiModels(totalDuration, preferAccuracy) : models
 
     let lastProgress = 0
     let lastError: unknown
@@ -963,9 +984,49 @@ async function transcribeWithKey(
         emit({ type: 'progress', progress: 100 })
 
         const maxSegmentEnd = currentMaxEnd
-        const finalSegments = normalizeTranscriptSegments(accumulatedSegments)
+        let finalSegments: TranscriptSegment[] = normalizeTranscriptSegments(accumulatedSegments).map((seg) => ({
+          ...seg,
+          text: cleanKhmerText(seg.text, options?.replacements)
+        }))
         const textFromSegments = finalSegments.map((s) => s.text).join('\n\n')
-        let finalText = textFromSegments || parsedTranscript.text || ''
+        let finalText = cleanKhmerText(textFromSegments || parsedTranscript.text || '', options?.replacements)
+
+        const shouldVerifyKhmer =
+          preferAccuracy &&
+          options?.khmerVerifyPass !== false &&
+          hasKhmerScript(finalText) &&
+          finalText.trim().length >= 20 &&
+          (Boolean(fileUri) || Boolean(audioInput.buffer))
+
+        if (shouldVerifyKhmer) {
+          emit({
+            type: 'status',
+            phase: 'processing',
+            message: 'Re-listening to verify Khmer words & spelling...'
+          })
+          try {
+            const preferredVerifyModel = modelName.includes('lite')
+              ? (activeModels.find((m) => !m.includes('lite')) || modelName)
+              : modelName
+            const verified = await verifyKhmerSegmentsWithAudio(apiKey, {
+              segments: finalSegments,
+              text: finalText,
+              mimeType: mediaMimeType,
+              inlineData: fileUri ? null : (audioInput.buffer || null),
+              fileUri: fileUri || null,
+              modelName: preferredVerifyModel,
+              customVocabulary: options?.customVocabulary,
+              replacements: options?.replacements,
+              timeoutMs: 32_000
+            })
+            if (verified) {
+              finalText = verified.text
+              finalSegments = verified.segments
+            }
+          } catch (verifyErr) {
+            console.warn('[Pipeline] Audio-grounded Khmer verification skipped:', verifyErr instanceof Error ? verifyErr.message : verifyErr)
+          }
+        }
 
         const wordCount = finalText ? finalText.split(/\s+/).filter(Boolean).length : 0
         const estimatedFromWords = wordCount > 0 ? Math.max(1, Math.round(wordCount / 2.3)) : 0
@@ -1102,15 +1163,20 @@ export async function transcribeUploadedMedia(
   keepUploadedFile = false
 ) {
   const assignedKey = keys[media.keyIndex]
+  const preferAccuracy =
+    media.options?.accuracyMode !== 'fast' ||
+    media.options?.languagePreference === 'khmer' ||
+    media.options?.languagePreference === 'bilingual'
   try {
     const result = await transcribeWithKey(
       assignedKey,
       { ...media, keepUploadedFile },
       media.sourceName,
-      await getGeminiModels(media.durationSeconds),
+      await getGeminiModels(media.durationSeconds, preferAccuracy),
       emit,
       buildTranscriptionPrompt(media.options),
-      media.keyIndex
+      media.keyIndex,
+      media.options
     )
     recordKeySuccess(media.keyIndex, result.latencyMs)
     return result
@@ -1152,12 +1218,38 @@ export async function runTranscriptionPipeline(
     emit({ type: 'status', phase: 'uploading' })
   }
   const mediaInput = await getMediaInputFromRequest(req, userId, keys)
-  const models = await getGeminiModels(mediaInput.durationSeconds)
-  const promptText = buildTranscriptionPrompt(mediaInput.options)
+
+  // Merge user's saved Khmer preferences & glossary with per-request options
+  let mergedOptions: TranscribeOptions = { ...(mediaInput.options || {}) }
+  try {
+    const userRow = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, role: true }
+    })
+    const isAdmin = Boolean(userRow && isUserAdmin(userRow.email, userRow.role))
+    const savedPrefs = await getKhmerPreferences(resolveKhmerPrefsScope({ userId, isAdmin }))
+    mergedOptions = {
+      ...mergedOptions,
+      accuracyMode: mergedOptions.accuracyMode ?? savedPrefs.accuracyMode,
+      khmerVerifyPass: mergedOptions.khmerVerifyPass ?? savedPrefs.khmerVerifyPass,
+      audioClarityFilter: mergedOptions.audioClarityFilter ?? savedPrefs.audioClarityFilter,
+      customVocabulary: mergeKhmerVocabulary(savedPrefs.customVocabulary, mergedOptions.customVocabulary),
+      replacements: mergeKhmerReplacements(savedPrefs.replacements, mergedOptions.replacements)
+    }
+  } catch {
+    // Non-fatal: continue with request options
+  }
+
+  const preferAccuracy =
+    mergedOptions.accuracyMode !== 'fast' ||
+    mergedOptions.languagePreference === 'khmer' ||
+    mergedOptions.languagePreference === 'bilingual'
+  const models = await getGeminiModels(mediaInput.durationSeconds, preferAccuracy)
+  const promptText = buildTranscriptionPrompt(mergedOptions)
 
   if (mediaInput.fileUri && mediaInput.keyIndex !== undefined) {
     return transcribeUploadedMedia(
-      { ...mediaInput, fileUri: mediaInput.fileUri, keyIndex: mediaInput.keyIndex },
+      { ...mediaInput, options: mergedOptions, fileUri: mediaInput.fileUri, keyIndex: mediaInput.keyIndex },
       keys,
       emit
     )
@@ -1166,11 +1258,20 @@ export async function runTranscriptionPipeline(
   const audioInput = await extractSpeechAudio({
     buffer: mediaInput.buffer!,
     mimeType: mediaInput.mimeType,
-    displayName: mediaInput.displayName
+    displayName: mediaInput.displayName,
+    enhanceSpeechClarity: Boolean(
+      (mergedOptions.accuracyMode !== 'fast' && mergedOptions.audioClarityFilter !== false) ||
+      mergedOptions.highSensitivity
+    )
   })
 
-  // The prompt is included so changes to transcription settings invalidate old results.
-  const audioHash = createHash('sha256').update(audioInput.buffer).update(promptText).digest('hex')
+  // The prompt & accuracy/glossary settings are included so changes invalidate stale cached results.
+  const cacheVariantKey = JSON.stringify({
+    accuracyMode: mergedOptions.accuracyMode || 'accurate',
+    khmerVerifyPass: mergedOptions.khmerVerifyPass !== false,
+    replacements: mergedOptions.replacements || []
+  })
+  const audioHash = createHash('sha256').update(audioInput.buffer).update(promptText).update(cacheVariantKey).digest('hex')
   const cached = await readTranscriptCache(userId, audioHash)
   if (cached) {
     emit({ type: 'progress', progress: 100 })
@@ -1206,7 +1307,8 @@ export async function runTranscriptionPipeline(
           models,
           onEvent,
           promptText,
-          index
+          index,
+          mergedOptions
         )
         recordKeySuccess(index, result.latencyMs)
         return result

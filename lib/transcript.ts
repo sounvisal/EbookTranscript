@@ -82,16 +82,100 @@ function countWords(text: string) {
   return countTranscriptWords(text)
 }
 
+export type KhmerReplacementRule = {
+  from: string
+  to: string
+}
+
 /**
- * Normalizes over-spaced Khmer script output (where AI inserts spaces between every Khmer word).
- * Preserves natural phrase/clause breaks when text is already normally spaced,
- * preserves spaces around Latin letters, numbers, and after Khmer/English sentence punctuation.
+ * Strictly unambiguous Khmer ASR non-word typos that never represent valid Khmer words in context.
+ * Applied deterministically (0ms, zero hallucination risk).
  */
-export function normalizeKhmerSpacing(text: string): string {
+const SAFE_KHMER_ASR_CORRECTIONS: ReadonlyArray<KhmerReplacementRule> = [
+  { from: 'ខ្យល់មូសុងអេសាន', to: 'ខ្យល់មូសុងឦសាន' },
+  { from: 'ធ្លាប់ជាំនោះណា', to: 'ធ្លាប់ជានរណា' },
+  { from: 'ទោះជារយ៉ាងណា', to: 'ទោះជាយ៉ាងណា' },
+  { from: 'ក៏បើលឺឡើង', to: 'ក៏បន្លឺឡើង' },
+  { from: 'សីទីម៉ែត្រ', to: 'សង់ទីម៉ែត្រ' },
+  { from: 'មណ្ឌលគីរី', to: 'មណ្ឌលគិរី' },
+  { from: 'ពេលប្រលឹម', to: 'ពេលព្រលឹម' },
+  { from: 'មកជារាំង', to: 'មករារាំង' },
+  { from: 'វែងអលាយ', to: 'វែងអន្លាយ' },
+  { from: 'រតនគីរី', to: 'រតនគិរី' },
+  { from: 'អបបរមា', to: 'អប្បបរមា' },
+  { from: 'វាំពុង', to: 'វាកំពុង' }
+]
+
+/**
+ * Deterministic Khmer Unicode & orthography sanitizer:
+ * - Removes stray BOM / repeated invisible joiners
+ * - Collapses impossible repeated Khmer coeng signs (្្) and doubled identical subscripts (e.g. ភ្ល្លែត -> ភ្លែត)
+ * - Collapses impossible doubled Khmer dependent vowels/signs (e.g. ាា -> ា, ំំ -> ំ)
+ * - Fixes strictly unambiguous Khmer ASR non-word typos and applies any user replacement rules
+ */
+export function applyKhmerReplacements(
+  text: string,
+  customReplacements?: ReadonlyArray<KhmerReplacementRule> | null
+): string {
+  if (!text || typeof text !== 'string') return text
+  const rules = [
+    ...SAFE_KHMER_ASR_CORRECTIONS,
+    ...(customReplacements || [])
+      .filter((r) => r && typeof r.from === 'string' && typeof r.to === 'string' && r.from.trim().length > 0)
+      .map((r) => ({ from: r.from.trim(), to: r.to.trim() }))
+  ].sort((a, b) => b.from.length - a.from.length)
+
+  let out = text
+  for (const rule of rules) {
+    if (!rule.from || rule.from === rule.to) continue
+    if (out.includes(rule.from)) {
+      out = out.split(rule.from).join(rule.to)
+    }
+  }
+  return out
+}
+
+export function cleanKhmerUnicode(text: string): string {
   if (!text || typeof text !== 'string') return text
   if (!/[\u1780-\u17FF]/.test(text)) return text
 
-  return text
+  let out = text
+    // Strip BOM and collapse duplicate zero-width spaces
+    .replace(/\uFEFF/g, '')
+    .replace(/\u200B{2,}/g, '\u200B')
+    // Collapse consecutive Khmer coeng signs (្្ -> ្)
+    .replace(/\u17D2{2,}/g, '\u17D2')
+    // Collapse impossible doubled identical Khmer coeng+consonant subscripts (e.g. ភ្ល្លែត -> ភ្លែត)
+    .replace(/(\u17D2[\u1780-\u17A2])\1+/g, '$1')
+    // Collapse impossible repeated identical dependent vowels (ាា, ិិ, ីី, etc.)
+    .replace(/([\u17B6-\u17C5])\1+/g, '$1')
+    // Collapse impossible repeated identical Khmer diacritic signs (ំំ, ះះ, ់់, ៉៉, ៊៊, ៌៌, ៍៍, ៏៏, ័័, ៑៑, ៝៝)
+    .replace(/([\u17C6-\u17D1\u17DD])\1+/g, '$1')
+    // Remove dangling coeng before whitespace or punctuation
+    .replace(/\u17D2(?=\s|[។៕៖ៗ?!,.)\]”’"']|$)/g, '')
+
+  return out
+}
+
+/**
+ * Normalizes over-spaced Khmer script output (where AI inserts spaces between every Khmer word),
+ * repairs invalid Khmer Unicode subscript/vowel sequences, and applies deterministic Khmer corrections.
+ * Preserves natural phrase/clause breaks when text is already normally spaced,
+ * preserves spaces around Latin letters, numbers, and after Khmer/English sentence punctuation.
+ */
+export function normalizeKhmerSpacing(
+  text: string,
+  customReplacements?: ReadonlyArray<KhmerReplacementRule> | null
+): string {
+  if (!text || typeof text !== 'string') return text
+  const hasKhmer = /[\u1780-\u17FF]/.test(text)
+  if (!hasKhmer && (!customReplacements || customReplacements.length === 0)) return text
+
+  let prepared = hasKhmer ? cleanKhmerUnicode(text) : text
+  prepared = applyKhmerReplacements(prepared, customReplacements)
+  if (!hasKhmer) return prepared
+
+  return prepared
     .split('\n')
     .map((line) => {
       // Remove spaces before Khmer & sentence punctuation (e.g. "ទេ ?" -> "ទេ?", "ឡើយ ។" -> "ឡើយ។")
@@ -107,6 +191,13 @@ export function normalizeKhmerSpacing(text: string): string {
       return out
     })
     .join('\n')
+}
+
+export function cleanKhmerText(
+  text: string,
+  customReplacements?: ReadonlyArray<KhmerReplacementRule> | null
+): string {
+  return normalizeKhmerSpacing(text, customReplacements)
 }
 
 function stripJsonFence(value: string) {
@@ -832,7 +923,7 @@ export function checkTranscriptIncompleteness(
   }
 
   const words = cleanText.split(/\s+/).filter(Boolean)
-  const wordCount = words.length
+  const wordCount = countTranscriptWords(cleanText)
 
   const maxSegmentEnd = segments && segments.length > 0
     ? segments.reduce((max, s) => {
@@ -993,12 +1084,15 @@ export function checkTranscriptIncompleteness(
     }
   }
 
+  const hasTimestampSegments = Boolean(segments && segments.length > 0)
+
   // 3. Duration & Audio Coverage Check:
   // RELAXED THRESHOLDS: TikTok/viral videos often have long music outros, intros, or dead space.
-  // Focus on SEVERE issues, not minor gaps.
+  // When timestamped segments are absent (plain-text Telegram path), maxSegmentEnd is only a rough
+  // word-rate estimate, so only flag severe cut-offs (avoid discarding slow-paced Khmer speech).
   if (totalDuration >= 20) {
-    // Severe cut-off: less than 40% coverage on any video >= 20s (RELAXED from 50%)
-    if (coverageRatio < 0.40) {
+    const severeThreshold = hasTimestampSegments ? 0.40 : 0.22
+    if (coverageRatio < severeThreshold) {
       return {
         isIncomplete: true,
         reason: `Severe cut-off: captured only ${(coverageRatio * 100).toFixed(0)}% of duration (${Math.round(maxSegmentEnd)}s / ${Math.round(totalDuration)}s)`,
@@ -1009,39 +1103,41 @@ export function checkTranscriptIncompleteness(
       }
     }
 
-    // Long media (>= 120s): more than 25 seconds missing at the end and < 85% coverage (RELAXED from 18s/92%)
-    if (totalDuration >= 120 && remainingSeconds > 25 && coverageRatio < 0.85) {
-      return {
-        isIncomplete: true,
-        reason: `Missing ending speech (~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s video, coverage ${(coverageRatio * 100).toFixed(0)}%)`,
-        coverageRatio,
-        remainingSeconds,
-        wordCount,
-        maxSegmentEnd
+    if (hasTimestampSegments) {
+      // Long media (>= 120s): more than 25 seconds missing at the end and < 85% coverage (RELAXED from 18s/92%)
+      if (totalDuration >= 120 && remainingSeconds > 25 && coverageRatio < 0.85) {
+        return {
+          isIncomplete: true,
+          reason: `Missing ending speech (~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s video, coverage ${(coverageRatio * 100).toFixed(0)}%)`,
+          coverageRatio,
+          remainingSeconds,
+          wordCount,
+          maxSegmentEnd
+        }
       }
-    }
 
-    // Medium-long media (60s - 120s): more than 20 seconds missing at the end and < 75% coverage (RELAXED from 14s/85%)
-    if (totalDuration >= 60 && totalDuration < 120 && remainingSeconds > 20 && coverageRatio < 0.75) {
-      return {
-        isIncomplete: true,
-        reason: `Premature stop: ~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s media`,
-        coverageRatio,
-        remainingSeconds,
-        wordCount,
-        maxSegmentEnd
+      // Medium-long media (60s - 120s): more than 20 seconds missing at the end and < 75% coverage (RELAXED from 14s/85%)
+      if (totalDuration >= 60 && totalDuration < 120 && remainingSeconds > 20 && coverageRatio < 0.75) {
+        return {
+          isIncomplete: true,
+          reason: `Premature stop: ~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s media`,
+          coverageRatio,
+          remainingSeconds,
+          wordCount,
+          maxSegmentEnd
+        }
       }
-    }
 
-    // Short-medium media (25s - 60s): more than 15 seconds missing at the end and < 70% coverage (RELAXED from 10s/80%)
-    if (totalDuration >= 25 && totalDuration < 60 && remainingSeconds > 15 && coverageRatio < 0.70) {
-      return {
-        isIncomplete: true,
-        reason: `Premature stop: ~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s media`,
-        coverageRatio,
-        remainingSeconds,
-        wordCount,
-        maxSegmentEnd
+      // Short-medium media (25s - 60s): more than 15 seconds missing at the end and < 70% coverage (RELAXED from 10s/80%)
+      if (totalDuration >= 25 && totalDuration < 60 && remainingSeconds > 15 && coverageRatio < 0.70) {
+        return {
+          isIncomplete: true,
+          reason: `Premature stop: ~${Math.round(remainingSeconds)}s uncaptured at end of ${Math.round(totalDuration)}s media`,
+          coverageRatio,
+          remainingSeconds,
+          wordCount,
+          maxSegmentEnd
+        }
       }
     }
 

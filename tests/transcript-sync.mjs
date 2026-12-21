@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { buildWordTimeline, splitTranscriptWords } from '../lib/transcriptSync.ts'
-import { checkTranscriptIncompleteness, normalizeTranscriptSegments, parseStructuredTranscriptText, serializeTranscriptForStorage, getPlainTranscriptText } from '../lib/transcript.ts'
+import { checkTranscriptIncompleteness, cleanKhmerText, cleanKhmerUnicode, normalizeTranscriptSegments, parseStructuredTranscriptText, serializeTranscriptForStorage, getPlainTranscriptText } from '../lib/transcript.ts'
 
 const text = 'Hello beautiful world.'
 const segment = { start: 0, end: 4, text, words: [
@@ -43,4 +43,25 @@ assert.equal(
   true,
   'strict dangling determiners like "the." should still flag cutoffs'
 )
-console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, and incompleteness checks.')
+assert.equal(
+  cleanKhmerUnicode('ភ្លើងភ្លែតភ្ល្លែត ព្រោះវា្្កំពុង'),
+  'ភ្លើងភ្លែតភ្លែត ព្រោះវា្កំពុង',
+  'collapse impossible doubled Khmer coeng subscripts and consecutive coeng marks'
+)
+assert.equal(
+  cleanKhmerText('ព្រោះវាំពុងនៅប្រមាណ ៣,៨ សីទីម៉ែត្រ ខ្យល់មូសុងអេសាន អបបរមា ពេលប្រលឹម។', [{ from: 'បាយប្រែ', to: 'បាក់បែក' }]),
+  'ព្រោះវាកំពុងនៅប្រមាណ ៣,៨ សង់ទីម៉ែត្រ ខ្យល់មូសុងឦសាន អប្បបរមា ពេលព្រលឹម។',
+  'apply deterministic Khmer ASR orthography fixes cleanly'
+)
+assert.equal(
+  cleanKhmerText('បេះដូងបាយប្រែច្រើនជាងគេ។', [{ from: 'បាយប្រែ', to: 'បាក់បែក' }]),
+  'បេះដូងបាក់បែកច្រើនជាងគេ។',
+  'apply custom user Khmer replacement rules'
+)
+const khmerSixtySec = 'ដឹងទេថាផែនដីរបស់យើងកំពុងតែវិលយឺតទៅៗហើយមួយថ្ងៃក៏កំពុងតែវែងទៅៗដែរ។ តែពាក្យថាយឺតនេះគឺយឺតដល់ថ្នាក់យើងស្ទើរតែមិនចាប់អារម្មណ៍ពោលគឺវាយឺតចុះប្រមាណ ១,៧ មីលីវិនាទីប៉ុណ្ណោះនៅក្នុងមួយសតវត្សរ៍។ ទោះមើលទៅតិចតួចក៏ពិតមែនប៉ុន្តែបើយើងបូកសរុបទៅវិញវាមានន័យថាកាលពីរាប់លានឆ្នាំមុនមួយថ្ងៃនៅលើផែនដីមានរយៈពេលត្រឹមតែប្រមាណ ២០ ម៉ោងប៉ុណ្ណោះ។'
+assert.equal(
+  checkTranscriptIncompleteness(khmerSixtySec, null, 35).isIncomplete,
+  false,
+  'continuous Khmer script without inter-word spaces must use Intl.Segmenter word count instead of triggering false cut-off'
+)
+console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, incompleteness, and Khmer orthography checks.')

@@ -1,7 +1,16 @@
 import { cleanGeminiModelName, DEFAULT_GEMINI_MODELS, getConfiguredKeys, getConfiguredModels } from './geminiConfig'
 import { getOperationsSettings, SafeModeError } from './operations'
 import { randomBytes } from 'node:crypto'
-import { checkTranscriptIncompleteness, normalizeKhmerSpacing, parseStructuredTranscriptText } from './transcript'
+import {
+  checkTranscriptIncompleteness,
+  cleanKhmerText,
+  countTranscriptWords,
+  hasKhmerScript,
+  normalizeKhmerSpacing,
+  parseStructuredTranscriptText,
+  type KhmerReplacementRule,
+  type TranscriptSegment
+} from './transcript'
 
 function getGeminiApiHost(): string {
   const raw = process.env.GEMINI_API_HOST || 'generativelanguage.googleapis.com'
@@ -254,7 +263,7 @@ export function buildGeminiGenerationConfig(modelName: string, responseMimeType?
   const cleanModel = cleanGeminiModelName(modelName) || DEFAULT_GEMINI_MODELS[0]
   const config: Record<string, any> = {
     maxOutputTokens: 65536,
-    temperature: 0.1
+    temperature: 0
   }
 
   if (responseMimeType) {
@@ -509,6 +518,10 @@ export async function transcribeAudioBufferWithGemini(
     preferredKeyIndex?: number
     durationSeconds?: number
     maxTotalMs?: number
+    accuracyMode?: 'fast' | 'accurate'
+    khmerVerifyPass?: boolean
+    customVocabulary?: string[]
+    replacements?: KhmerReplacementRule[]
   }
 ): Promise<{ text: string; language: string; model: string; keyIndex: number }> {
   const keys = getConfiguredKeys()
@@ -536,23 +549,33 @@ export async function transcribeAudioBufferWithGemini(
     ? options.preferredKeyIndex
     : Math.abs(bufferTranscribeKeyCounter++) % keys.length
 
+  const preferAccuracy = options?.accuracyMode !== 'fast'
   const orderedKeys = getOptimalKeyOrder(preferredIdx, keys)
   const models = operations.model === 'auto'
-    ? getOptimalModelOrder(options?.durationSeconds)
+    ? getOptimalModelOrder(options?.durationSeconds, { preferAccuracy })
     : [operations.model, ...getConfiguredModels().filter((m) => m !== operations.model)]
 
-  const prompt = [
-    'You are an expert multilingual audio transcription AI specialized in automatic language detection (Khmer / ភាសាខ្មែរ, English, and bilingual speech) and noisy audio extraction.',
+  const vocabTerms = (options?.customVocabulary || []).map((v) => v.trim()).filter(Boolean)
+  const promptParts = [
+    'You are an expert native Cambodian (Khmer / ភាសាខ្មែរ) and English audio transcription AI specialized in high-accuracy verbatim speech recognition and noisy audio extraction.',
     'Listen carefully to the entire audio from the very beginning to the absolute end.',
     '1. AUTOMATIC LANGUAGE DETECTION: Detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".',
-    '2. VERBATIM SPEECH ACCURACY & KHMER ORTHOGRAPHY: Transcribe every spoken word accurately in the native script. For Khmer speech, output natural Khmer script (អក្សរខ្មែរ) WITHOUT putting spaces between every individual word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ" instead of "ធ្លាប់ ឃើញ វីដេអូ ទឹក សមុទ្រ"), using spaces only at natural clause/phrase pauses, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it. For English speech, output English.',
+    '2. VERBATIM KHMER ACCURACY & STANDARD ORTHOGRAPHY: Transcribe every spoken word accurately in standard modern Khmer script (អក្សរខ្មែរ, Chuon Nath orthography). Pay close attention to Khmer consonants, subscripts (ជើង), vowels, and phonetic homophones so words match the real spoken meaning (e.g. distinguish អ្នក vs នាក់, វាកំពុង vs វាំពុង, រារាំង vs ជារាំង, បន្លឺ vs បើលឺ, ឦសាន vs អេសាន, អប្បបរមា vs អបបរមា, ព្រលឹម vs ប្រលឹម, សង់ទីម៉ែត្រ vs សីទីម៉ែត្រ). Never produce invalid doubled subscripts. Do NOT put spaces between every individual Khmer word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ"), using spaces only at natural clause/phrase pauses, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it.',
     '3. HIGH-SENSITIVITY: Transcribe verbatim even with background music, sound effects, noise, quiet speech, singing, or fast speaking.',
     '4. COMPLETE RECORDING CONTINUITY & COMPILATIONS: Transcribe the entire duration verbatim from start to finish without stopping. For compilations or countdowns (e.g. "Number 10" down to "Number 1" or Khmer countdowns), you MUST transcribe all entries completely all the way through the final #1 item and conclusion without stopping at intermediate pauses.',
-    '5. CLEAN PARAGRAPH STRUCTURE: Organize the spoken narrative into clean, well-spaced paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one single unbroken wall of text. For storytelling, dialogue, or news commentary, begin a new paragraph whenever the topic, scene, or speaker shifts.',
+    '5. CLEAN PARAGRAPH STRUCTURE: Organize the spoken narrative into clean, well-spaced paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one single unbroken wall of text. For storytelling, dialogue, or news commentary, begin a new paragraph whenever the topic, scene, or speaker shifts.'
+  ]
+  if (vocabTerms.length > 0) {
+    promptParts.push(
+      `6. CUSTOM GLOSSARY & DOMAIN TERMS: Pay special attention to these exact spellings when heard in speech: ${vocabTerms.map((v) => `"${v}"`).join(', ')}.`
+    )
+  }
+  promptParts.push(
     'Format strictly as valid JSON with raw UTF-8 Unicode characters directly (never \\uXXXX escape sequences) using this exact shape:',
     '{"language":"Khmer","text":"First paragraph of transcript.\\n\\nSecond paragraph of transcript."}',
     'Only return empty text if the audio is 100% complete dead silence or pure instrumental music with zero human words.'
-  ].join(' ')
+  )
+  const prompt = promptParts.join(' ')
 
   const maxTotalMs = Math.max(20_000, options?.maxTotalMs ?? 180_000)
   const deadlineAt = Date.now() + maxTotalMs
@@ -566,6 +589,56 @@ export async function transcribeAudioBufferWithGemini(
   const inlineHosts = host !== 'generativelanguage.googleapis.com'
     ? [host, 'generativelanguage.googleapis.com']
     : [host]
+
+  const finalizeKhmerResult = async (candidate: {
+    text: string
+    language: string
+    model: string
+    keyIndex: number
+    cleanKey: string
+    uploadedFile: GeminiFile | null
+  }) => {
+    let finalText = cleanKhmerText(candidate.text, options?.replacements)
+    const shouldVerify =
+      preferAccuracy &&
+      options?.khmerVerifyPass !== false &&
+      hasKhmerScript(finalText) &&
+      finalText.trim().length >= 20 &&
+      deadlineAt - Date.now() > 22_000
+
+    if (shouldVerify) {
+      try {
+        const verifyModels = [
+          ...(candidate.model.includes('lite') ? models.filter((m) => !m.includes('lite') && !degradedModelsForCall.has(m)) : []),
+          candidate.model,
+          ...models.filter((m) => !degradedModelsForCall.has(m))
+        ]
+        const uniqueVerifyModels = [...new Set(verifyModels)].slice(0, 2)
+        const verified = await verifyKhmerTranscriptWithAudio(candidate.cleanKey, {
+          draftText: finalText,
+          mimeType: candidate.uploadedFile?.mimeType || mimeType,
+          inlineBase64: useInline ? inlineBase64 : null,
+          fileUri: candidate.uploadedFile?.uri || null,
+          models: uniqueVerifyModels,
+          customVocabulary: vocabTerms,
+          replacements: options?.replacements,
+          timeoutMs: Math.min(30_000, Math.max(10_000, deadlineAt - Date.now() - 4_000))
+        })
+        if (verified) {
+          finalText = verified
+        }
+      } catch (verifyErr) {
+        console.warn('[Gemini Transcribe] Audio-grounded Khmer verification skipped:', verifyErr instanceof Error ? verifyErr.message : verifyErr)
+      }
+    }
+
+    return {
+      text: finalText,
+      language: candidate.language,
+      model: candidate.model,
+      keyIndex: candidate.keyIndex
+    }
+  }
 
   for (const { index: keyIdx, key: apiKey } of orderedKeys) {
     if (Date.now() >= deadlineAt - 5_000) {
@@ -686,14 +759,14 @@ export async function transcribeAudioBufferWithGemini(
             text = rawResponseText.trim()
           }
 
-          text = normalizeKhmerSpacing(text)
+          text = cleanKhmerText(text, options?.replacements)
 
           const latencyMs = Date.now() - t0
           // Validate transcript completeness with real duration, and NEVER discard a valid non-empty transcript
           const incompleteness = checkTranscriptIncompleteness(text, null, options?.durationSeconds || 0)
           const hasNextModel = runnableModels.slice(mIdx + 1).some((m) => !degradedModelsForCall.has(m))
           if (incompleteness.isIncomplete && text.trim()) {
-            const wc = text.trim().split(/\s+/).filter(Boolean).length
+            const wc = countTranscriptWords(text)
             if (!bestIncompleteResult || wc > bestIncompleteResult.wordCount) {
               bestIncompleteResult = { text, language, model: modelName, keyIndex: keyIdx, wordCount: wc, latencyMs }
             }
@@ -706,7 +779,14 @@ export async function transcribeAudioBufferWithGemini(
           recordKeySuccess(keyIdx, latencyMs)
           recordModelSuccess(modelName, latencyMs)
 
-          return { text, language, model: modelName, keyIndex: keyIdx }
+          return await finalizeKhmerResult({
+            text,
+            language,
+            model: modelName,
+            keyIndex: keyIdx,
+            cleanKey,
+            uploadedFile
+          })
         } catch (err) {
           const latencyMs = Date.now() - t0
           lastError = err instanceof Error ? err : new Error(String(err))
@@ -737,12 +817,14 @@ export async function transcribeAudioBufferWithGemini(
       if (bestIncompleteResult) {
         recordKeySuccess(bestIncompleteResult.keyIndex, bestIncompleteResult.latencyMs)
         recordModelSuccess(bestIncompleteResult.model, bestIncompleteResult.latencyMs)
-        return {
+        return await finalizeKhmerResult({
           text: bestIncompleteResult.text,
           language: bestIncompleteResult.language,
           model: bestIncompleteResult.model,
-          keyIndex: bestIncompleteResult.keyIndex
-        }
+          keyIndex: bestIncompleteResult.keyIndex,
+          cleanKey,
+          uploadedFile
+        })
       }
     } catch (uploadErr) {
       lastError = uploadErr instanceof Error ? uploadErr : new Error(String(uploadErr))
@@ -759,7 +841,7 @@ export async function transcribeAudioBufferWithGemini(
     recordKeySuccess(bestIncompleteResult.keyIndex, bestIncompleteResult.latencyMs)
     recordModelSuccess(bestIncompleteResult.model, bestIncompleteResult.latencyMs)
     return {
-      text: bestIncompleteResult.text,
+      text: cleanKhmerText(bestIncompleteResult.text, options?.replacements),
       language: bestIncompleteResult.language,
       model: bestIncompleteResult.model,
       keyIndex: bestIncompleteResult.keyIndex
@@ -767,5 +849,333 @@ export async function transcribeAudioBufferWithGemini(
   }
 
   throw lastError || new Error('All Gemini API keys and models timed out or failed to transcribe audio.')
+}
+
+function isReasonableKhmerRevision(original: string, revised: string, minRatio = 0.72, maxRatio = 1.35): boolean {
+  const origClean = original.trim()
+  const revClean = revised.trim()
+  if (!origClean || !revClean) return false
+  const ratio = revClean.length / origClean.length
+  return ratio >= minRatio && ratio <= maxRatio
+}
+
+/**
+ * Audio-grounded Khmer verification pass:
+ * Re-listens to the actual audio alongside the draft transcript to correct misheard Khmer words,
+ * dropped syllables, wrong pronouns/numbers, and spelling/subscript errors without rewriting meaning.
+ */
+export async function verifyKhmerTranscriptWithAudio(
+  apiKey: string,
+  input: {
+    draftText: string
+    mimeType: string
+    inlineBase64?: string | null
+    fileUri?: string | null
+    models?: string[]
+    customVocabulary?: string[]
+    replacements?: KhmerReplacementRule[]
+    timeoutMs?: number
+  }
+): Promise<string | null> {
+  if (!input.draftText?.trim() || (!input.inlineBase64 && !input.fileUri)) return null
+
+  const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
+  const candidateModels = input.models?.length ? input.models : ['gemini-2.5-flash', 'gemini-3.5-flash-lite']
+  const vocabHint = input.customVocabulary?.length
+    ? `Use these exact spellings whenever heard: ${input.customVocabulary.map((v) => `"${v}"`).join(', ')}. `
+    : ''
+
+  const verifyPrompt = [
+    'You are a native Cambodian (Khmer / ភាសាខ្មែរ) speech transcription auditor.',
+    'Listen carefully to the attached audio from start to finish while reviewing the draft Khmer transcript below.',
+    'Your ONLY job is to fix genuine speech-recognition mistakes by checking what is ACTUALLY spoken in the audio:',
+    '- Fix phonetically misheard Khmer words, dropped syllables, wrong pronouns/numbers, and wrong Khmer spelling or subscripts (ជើង).',
+    '- Preserve the exact paragraph structure (\\n\\n), sentence order, and speaker wording. Do NOT summarize, omit any sentence, or paraphrase words that were already heard correctly.',
+    '- Keep natural Khmer spacing (join words continuously within phrases; spaces only at clause breaks, after ។, and around English words/numbers).',
+    vocabHint,
+    'Return strictly valid JSON with raw UTF-8 characters (no \\uXXXX escapes): {"text":"...corrected transcript..."}',
+    '',
+    'Draft transcript:',
+    input.draftText
+  ].filter(Boolean).join('\n')
+
+  const mediaPart = input.inlineBase64
+    ? { inlineData: { mimeType: input.mimeType, data: input.inlineBase64 } }
+    : { fileData: { mimeType: input.mimeType, fileUri: input.fileUri as string } }
+
+  const host = getGeminiApiHost()
+  const hosts = host !== 'generativelanguage.googleapis.com'
+    ? [host, 'generativelanguage.googleapis.com']
+    : [host]
+  const totalBudgetMs = Math.max(8_000, input.timeoutMs ?? 28_000)
+  const deadlineAt = Date.now() + totalBudgetMs
+
+  for (const rawModel of candidateModels) {
+    if (Date.now() >= deadlineAt - 2_000) break
+    const modelName = cleanGeminiModelName(rawModel) || DEFAULT_GEMINI_MODELS[0]
+    const payloadBody = JSON.stringify({
+      contents: [{ parts: [{ text: verifyPrompt }, mediaPart] }],
+      safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+      generationConfig: buildGeminiGenerationConfig(modelName, 'application/json')
+    })
+
+    for (const targetHost of hosts) {
+      const remaining = deadlineAt - Date.now()
+      if (remaining <= 2_000) break
+      const isLastHost = targetHost === hosts[hosts.length - 1]
+      try {
+        const res = await fetch(`https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-client': GEMINI_API_CLIENT,
+            'x-goog-api-key': cleanKey
+          },
+          body: payloadBody,
+          signal: AbortSignal.timeout(Math.min(!isLastHost ? 18_000 : 28_000, remaining))
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          const isProxyGatewayError = !isLastHost && (!data.error?.message || res.status === 502 || res.status === 504 || res.status >= 520)
+          if (isProxyGatewayError) continue
+          break
+        }
+        const rawText = extractTextFromGenerateContentResponse(data)
+        const parsed = parseStructuredTranscriptText(rawText)
+        const candidateText = cleanKhmerText(parsed?.text || '', input.replacements)
+        if (isReasonableKhmerRevision(input.draftText, candidateText)) {
+          return candidateText
+        }
+        return null
+      } catch {
+        if (isLastHost) break
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Audio-grounded Khmer verification for timestamped Web segments.
+ * Preserves exact start/end timestamps while correcting misheard Khmer words per segment.
+ */
+export async function verifyKhmerSegmentsWithAudio(
+  apiKey: string,
+  input: {
+    segments: TranscriptSegment[]
+    text: string
+    mimeType: string
+    inlineData?: Buffer | null
+    fileUri?: string | null
+    modelName?: string
+    customVocabulary?: string[]
+    replacements?: KhmerReplacementRule[]
+    timeoutMs?: number
+  }
+): Promise<{ text: string; segments: TranscriptSegment[] } | null> {
+  if (!input.segments.length || (!input.inlineData && !input.fileUri)) return null
+
+  const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
+  const modelName = cleanGeminiModelName(input.modelName) || 'gemini-2.5-flash'
+  const vocabHint = input.customVocabulary?.length
+    ? `Use these exact spellings whenever heard: ${input.customVocabulary.map((v) => `"${v}"`).join(', ')}. `
+    : ''
+
+  const indexedDraft = input.segments.map((seg, i) => ({ i, text: seg.text }))
+  const verifyPrompt = [
+    'You are a native Cambodian (Khmer / ភាសាខ្មែរ) speech transcription auditor.',
+    'Listen carefully to the attached audio from start to finish while checking each numbered Khmer transcript segment below.',
+    'Fix ONLY genuine speech-recognition mistakes (misheard Khmer words, dropped syllables, wrong pronouns/numbers, invalid subscripts or spelling) based on what is ACTUALLY spoken in the audio.',
+    'Keep the EXACT same number of segments in the EXACT same order (same index "i"). Do NOT merge, split, drop, summarize, or rewrite already-correct phrases.',
+    'Keep natural Khmer spacing (join words continuously within phrases; spaces only at clause breaks, after ។, and around English words/numbers).',
+    vocabHint,
+    'Return strictly valid JSON with raw UTF-8 characters: {"segments":[{"i":0,"text":"corrected segment text"}]}',
+    '',
+    'Draft segments:',
+    JSON.stringify(indexedDraft)
+  ].filter(Boolean).join('\n')
+
+  const mediaPart = input.inlineData
+    ? { inlineData: { mimeType: input.mimeType, data: input.inlineData.toString('base64') } }
+    : { fileData: { mimeType: input.mimeType, fileUri: input.fileUri as string } }
+
+  const host = getGeminiApiHost()
+  const hosts = host !== 'generativelanguage.googleapis.com'
+    ? [host, 'generativelanguage.googleapis.com']
+    : [host]
+  const deadlineAt = Date.now() + Math.max(10_000, input.timeoutMs ?? 35_000)
+
+  const payloadBody = JSON.stringify({
+    contents: [{ parts: [{ text: verifyPrompt }, mediaPart] }],
+    safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+    generationConfig: buildGeminiGenerationConfig(modelName, 'application/json')
+  })
+
+  for (const targetHost of hosts) {
+    const remaining = deadlineAt - Date.now()
+    if (remaining <= 2_000) break
+    const isLastHost = targetHost === hosts[hosts.length - 1]
+    try {
+      const res = await fetch(`https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-client': GEMINI_API_CLIENT,
+          'x-goog-api-key': cleanKey
+        },
+        body: payloadBody,
+        signal: AbortSignal.timeout(Math.min(!isLastHost ? 20_000 : 35_000, remaining))
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        const isProxyGatewayError = !isLastHost && (!data.error?.message || res.status === 502 || res.status === 504 || res.status >= 520)
+        if (isProxyGatewayError) continue
+        return null
+      }
+      const rawText = extractTextFromGenerateContentResponse(data)
+      const cleanedJson = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+      const parsed = JSON.parse(cleanedJson) as { segments?: Array<{ i?: number; text?: string }> }
+      if (!Array.isArray(parsed?.segments) || parsed.segments.length !== input.segments.length) {
+        return null
+      }
+
+      const revisedSegments: TranscriptSegment[] = input.segments.map((orig, idx) => {
+        const item = parsed.segments?.find((s) => s.i === idx) ?? parsed.segments?.[idx]
+        const candidate = typeof item?.text === 'string' ? cleanKhmerText(item.text.trim(), input.replacements) : ''
+        if (!candidate || !isReasonableKhmerRevision(orig.text, candidate, 0.55, 1.55)) {
+          return { ...orig, text: cleanKhmerText(orig.text, input.replacements) }
+        }
+        return {
+          ...orig,
+          text: candidate,
+          words: candidate === orig.text ? orig.words : undefined
+        }
+      })
+
+      const revisedText = revisedSegments.map((s) => s.text).join('\n\n')
+      if (!isReasonableKhmerRevision(input.text, revisedText)) {
+        return null
+      }
+      return { text: revisedText, segments: revisedSegments }
+    } catch {
+      if (isLastHost) return null
+    }
+  }
+
+  return null
+}
+
+/**
+ * Strictly constrained Khmer orthography & subscript pass when no audio is available
+ * (e.g. fixing an older transcript opened from History). Only corrects clear spelling/subscript
+ * mistakes and saved glossary terms; refuses to rewrite or invent words.
+ */
+export async function proofreadKhmerOrthography(
+  apiKey: string,
+  input: {
+    segments: TranscriptSegment[]
+    text: string
+    customVocabulary?: string[]
+    replacements?: KhmerReplacementRule[]
+    timeoutMs?: number
+  }
+): Promise<{ text: string; segments: TranscriptSegment[] }> {
+  const preCleanedSegments = input.segments.map((seg) => {
+    const cleaned = cleanKhmerText(seg.text, input.replacements)
+    return { ...seg, text: cleaned, words: cleaned === seg.text ? seg.words : undefined }
+  })
+  const preCleanedText = preCleanedSegments.length
+    ? preCleanedSegments.map((s) => s.text).join('\n\n')
+    : cleanKhmerText(input.text, input.replacements)
+
+  if (!hasKhmerScript(preCleanedText)) {
+    return { text: preCleanedText, segments: preCleanedSegments }
+  }
+
+  const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
+  const vocabHint = input.customVocabulary?.length
+    ? `Preferred exact spellings: ${input.customVocabulary.map((v) => `"${v}"`).join(', ')}. `
+    : ''
+
+  const indexed = preCleanedSegments.length
+    ? preCleanedSegments.map((seg, i) => ({ i, text: seg.text }))
+    : [{ i: 0, text: preCleanedText }]
+
+  const prompt = [
+    'You are a conservative Cambodian (Khmer / ភាសាខ្មែរ) orthography proofreader.',
+    'Fix ONLY unmistakable Khmer spelling mistakes, invalid subscripts (ជើង), and clearly broken ASR typos (like នាក់→អ្នក when used as "you", វាំពុង→វាកំពុង, សីទីម៉ែត្រ→សង់ទីម៉ែត្រ, អបបរមា→អប្បបរមា).',
+    'STRICT RULE: If you are not 95% sure a word is a typo, DO NOT change it. Never guess or replace valid Khmer words with synonyms, and never add or delete sentences.',
+    vocabHint,
+    'Return strictly valid JSON: {"segments":[{"i":0,"text":"..."}]}',
+    '',
+    JSON.stringify(indexed)
+  ].filter(Boolean).join('\n')
+
+  const host = getGeminiApiHost()
+  const hosts = host !== 'generativelanguage.googleapis.com'
+    ? [host, 'generativelanguage.googleapis.com']
+    : [host]
+
+  for (const modelName of ['gemini-2.5-flash', 'gemini-3.5-flash-lite']) {
+    const payloadBody = JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+      generationConfig: buildGeminiGenerationConfig(modelName, 'application/json')
+    })
+
+    for (const targetHost of hosts) {
+      const isLastHost = targetHost === hosts[hosts.length - 1]
+      try {
+        const res = await fetch(`https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-client': GEMINI_API_CLIENT,
+            'x-goog-api-key': cleanKey
+          },
+          body: payloadBody,
+          signal: AbortSignal.timeout(Math.min(!isLastHost ? 12_000 : 18_000, input.timeoutMs ?? 20_000))
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          const isProxyGatewayError = !isLastHost && (!data.error?.message || res.status === 502 || res.status === 504 || res.status >= 520)
+          if (isProxyGatewayError) continue
+          break
+        }
+        const rawText = extractTextFromGenerateContentResponse(data)
+        const cleanedJson = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+        const parsed = JSON.parse(cleanedJson) as { segments?: Array<{ i?: number; text?: string }> }
+        if (!Array.isArray(parsed?.segments) || parsed.segments.length !== indexed.length) {
+          return { text: preCleanedText, segments: preCleanedSegments }
+        }
+
+        if (!preCleanedSegments.length) {
+          const candidate = cleanKhmerText(String(parsed.segments[0]?.text || '').trim(), input.replacements)
+          return {
+            text: isReasonableKhmerRevision(preCleanedText, candidate, 0.85, 1.15) ? candidate : preCleanedText,
+            segments: []
+          }
+        }
+
+        const revisedSegments: TranscriptSegment[] = preCleanedSegments.map((orig, idx) => {
+          const item = parsed.segments?.find((s) => s.i === idx) ?? parsed.segments?.[idx]
+          const candidate = typeof item?.text === 'string' ? cleanKhmerText(item.text.trim(), input.replacements) : ''
+          if (!candidate || !isReasonableKhmerRevision(orig.text, candidate, 0.82, 1.18)) {
+            return orig
+          }
+          return { ...orig, text: candidate, words: candidate === orig.text ? orig.words : undefined }
+        })
+        return {
+          text: revisedSegments.map((s) => s.text).join('\n\n'),
+          segments: revisedSegments
+        }
+      } catch {
+        if (isLastHost) break
+      }
+    }
+  }
+
+  return { text: preCleanedText, segments: preCleanedSegments }
 }
 
