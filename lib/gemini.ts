@@ -154,7 +154,7 @@ function parseFileId(fileId: string) {
   return stripped.replace(/[^a-zA-Z0-9_-]/g, '')
 }
 
-export async function uploadGeminiFile(apiKey: string, file: { buffer: Buffer; mimeType: string; displayName: string }) {
+export async function uploadGeminiFile(apiKey: string, file: { buffer: Buffer; mimeType: string; displayName: string; timeoutMs?: number }) {
   const boundary = randomBytes(16).toString('hex')
   const metadata = JSON.stringify({
     file: {
@@ -176,7 +176,7 @@ export async function uploadGeminiFile(apiKey: string, file: { buffer: Buffer; m
       'X-Goog-Upload-Protocol': 'multipart'
     },
     body,
-    timeoutMs: UPLOAD_TIMEOUT_MS
+    timeoutMs: file.timeoutMs ?? UPLOAD_TIMEOUT_MS
   })
 }
 
@@ -276,7 +276,7 @@ export function buildGeminiGenerationConfig(modelName: string, responseMimeType?
   return config
 }
 
-export async function generateGeminiTranscript(apiKey: string, input: { modelName: string; prompt: string; fileUri: string; mimeType: string }) {
+export async function generateGeminiTranscript(apiKey: string, input: { modelName: string; prompt: string; fileUri: string; mimeType: string; timeoutMs?: number }) {
   const cleanModel = cleanGeminiModelName(input.modelName) || DEFAULT_GEMINI_MODELS[0]
   const response = await geminiRequest<GeminiGenerateContentResponse>(
     apiKey,
@@ -303,7 +303,7 @@ export async function generateGeminiTranscript(apiKey: string, input: { modelNam
         safetySettings: PERMISSIVE_SAFETY_SETTINGS,
         generationConfig: buildGeminiGenerationConfig(cleanModel)
       }),
-      timeoutMs: GENERATION_TIMEOUT_MS
+      timeoutMs: input.timeoutMs ?? GENERATION_TIMEOUT_MS
     }
   )
 
@@ -508,6 +508,7 @@ export async function transcribeAudioBufferWithGemini(
   options?: {
     preferredKeyIndex?: number
     durationSeconds?: number
+    maxTotalMs?: number
   }
 ): Promise<{ text: string; language: string; model: string; keyIndex: number }> {
   const keys = getConfiguredKeys()
@@ -553,7 +554,11 @@ export async function transcribeAudioBufferWithGemini(
     'Only return empty text if the audio is 100% complete dead silence or pure instrumental music with zero human words.'
   ].join(' ')
 
+  const maxTotalMs = Math.max(20_000, options?.maxTotalMs ?? 180_000)
+  const deadlineAt = Date.now() + maxTotalMs
   let lastError: Error | null = null
+  let bestIncompleteResult: { text: string; language: string; model: string; keyIndex: number; wordCount: number; latencyMs: number } | null = null
+  const degradedModelsForCall = new Set<string>()
   const INLINE_LIMIT_BYTES = 10 * 1024 * 1024 // 10 MB raw (~13.3 MB base64, safely under Gemini's 20 MB inline payload cap)
   const useInline = buffer.length <= INLINE_LIMIT_BYTES
   const inlineBase64 = useInline ? buffer.toString('base64') : null
@@ -563,20 +568,39 @@ export async function transcribeAudioBufferWithGemini(
     : [host]
 
   for (const { index: keyIdx, key: apiKey } of orderedKeys) {
+    if (Date.now() >= deadlineAt - 5_000) {
+      break
+    }
+
+    const runnableModels = models.filter((m) => !degradedModelsForCall.has(m))
+    if (runnableModels.length === 0) {
+      break
+    }
+
     const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
     let uploadedFile: GeminiFile | null = null
 
     try {
       // Upload large media ONCE per key and reuse across all fallback models on that key
       if (!useInline) {
-        const uploadRes = await uploadGeminiFile(cleanKey, { buffer, mimeType, displayName })
+        const uploadBudgetMs = Math.min(UPLOAD_TIMEOUT_MS, Math.max(15_000, deadlineAt - Date.now() - 15_000))
+        const uploadRes = await uploadGeminiFile(cleanKey, { buffer, mimeType, displayName, timeoutMs: uploadBudgetMs })
         uploadedFile = uploadRes.file
         if (uploadedFile.state && uploadedFile.state !== GEMINI_FILE_STATE_ACTIVE) {
-          uploadedFile = await waitForGeminiFile(cleanKey, uploadedFile.name)
+          const maxPollAttempts = Math.max(3, Math.min(20, Math.floor((deadlineAt - Date.now() - 15_000) / 1500)))
+          uploadedFile = await waitForGeminiFile(cleanKey, uploadedFile.name, { attempts: maxPollAttempts })
         }
       }
 
-      for (const modelName of models) {
+      for (let mIdx = 0; mIdx < runnableModels.length; mIdx += 1) {
+        const modelName = runnableModels[mIdx]
+        if (degradedModelsForCall.has(modelName)) continue
+
+        const modelRemainingMs = deadlineAt - Date.now()
+        if (modelRemainingMs <= 5_000) {
+          break
+        }
+
         const t0 = Date.now()
         try {
           let rawResponseText = ''
@@ -602,6 +626,15 @@ export async function transcribeAudioBufferWithGemini(
 
             let inlineErr: unknown = null
             for (const targetHost of inlineHosts) {
+              const hostRemainingMs = deadlineAt - Date.now()
+              if (hostRemainingMs <= 4_000) {
+                inlineErr = inlineErr || new Error('Transcription deadline exceeded.')
+                break
+              }
+              const isLastHost = targetHost === inlineHosts[inlineHosts.length - 1]
+              const perHostCapMs = !isLastHost ? 25_000 : 45_000
+              const attemptTimeoutMs = Math.min(perHostCapMs, Math.max(5_000, hostRemainingMs - 1_000))
+
               try {
                 const url = `https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`
                 const res = await fetch(url, {
@@ -612,28 +645,36 @@ export async function transcribeAudioBufferWithGemini(
                     'x-goog-api-key': cleanKey
                   },
                   body: payloadBody,
-                  signal: AbortSignal.timeout(90_000)
+                  signal: AbortSignal.timeout(attemptTimeoutMs)
                 })
 
                 const data = await res.json().catch(() => ({}))
                 if (!res.ok) {
-                  throw new Error(data.error?.message || `Gemini HTTP ${res.status}`)
+                  const errMsg = data.error?.message || `Gemini HTTP ${res.status}`
+                  const isProxyGatewayError =
+                    !isLastHost &&
+                    (!data.error?.message || res.status === 502 || res.status === 504 || res.status >= 520)
+                  const apiErr = Object.assign(new Error(errMsg), { isDirectApiError: !isProxyGatewayError })
+                  throw apiErr
                 }
                 rawResponseText = extractTextFromGenerateContentResponse(data)
                 inlineErr = null
                 break
               } catch (err) {
                 inlineErr = err
-                if (targetHost === inlineHosts[inlineHosts.length - 1]) throw err
+                const isDirectApiError = Boolean((err as { isDirectApiError?: boolean })?.isDirectApiError)
+                if (isLastHost || isDirectApiError) throw err
               }
             }
             if (inlineErr) throw inlineErr
           } else if (uploadedFile) {
+            const genTimeoutMs = Math.min(60_000, Math.max(10_000, deadlineAt - Date.now() - 2_000))
             rawResponseText = await generateGeminiTranscript(cleanKey, {
               modelName,
               prompt,
               fileUri: uploadedFile.uri,
-              mimeType: uploadedFile.mimeType || mimeType
+              mimeType: uploadedFile.mimeType || mimeType,
+              timeoutMs: genTimeoutMs
             })
           }
 
@@ -647,15 +688,22 @@ export async function transcribeAudioBufferWithGemini(
 
           text = normalizeKhmerSpacing(text)
 
-          // Validate transcript completeness before accepting
-          const incompleteness = checkTranscriptIncompleteness(text, null, 0)
-          if (incompleteness.isIncomplete && models.indexOf(modelName) < models.length - 1) {
-            console.warn(`[Gemini Transcribe] Model ${modelName} returned incomplete transcript (${incompleteness.reason}); failing over to next model...`)
-            continue
+          const latencyMs = Date.now() - t0
+          // Validate transcript completeness with real duration, and NEVER discard a valid non-empty transcript
+          const incompleteness = checkTranscriptIncompleteness(text, null, options?.durationSeconds || 0)
+          const hasNextModel = runnableModels.slice(mIdx + 1).some((m) => !degradedModelsForCall.has(m))
+          if (incompleteness.isIncomplete && text.trim()) {
+            const wc = text.trim().split(/\s+/).filter(Boolean).length
+            if (!bestIncompleteResult || wc > bestIncompleteResult.wordCount) {
+              bestIncompleteResult = { text, language, model: modelName, keyIndex: keyIdx, wordCount: wc, latencyMs }
+            }
+            if (hasNextModel && deadlineAt - Date.now() > 20_000) {
+              console.warn(`[Gemini Transcribe] Model ${modelName} returned potentially incomplete transcript (${incompleteness.reason}); trying fallback model...`)
+              continue
+            }
           }
 
-          const latencyMs = Date.now() - t0
-          recordKeySuccess(keyIdx)
+          recordKeySuccess(keyIdx, latencyMs)
           recordModelSuccess(modelName, latencyMs)
 
           return { text, language, model: modelName, keyIndex: keyIdx }
@@ -665,11 +713,35 @@ export async function transcribeAudioBufferWithGemini(
           recordModelFailure({ model: modelName, error: lastError, latencyMs, skipTelegramAlert: true })
           console.warn(`[Gemini Transcribe] Failover from ${modelName} on Key #${keyIdx + 1}:`, lastError.message)
           const is429 = /429|resource_exhausted|rate limit|quota/i.test(lastError.message)
-          if (is429 && keys.length > 1) {
+          const isInvalidKey = /api_key_invalid|invalid api key|api key not found/i.test(lastError.message)
+          const is503OrTimeout =
+            /503|service unavailable|high demand|overloaded|timeout|aborted/i.test(lastError.message) ||
+            lastError.name === 'TimeoutError' ||
+            lastError.name === 'AbortError'
+
+          if ((is429 || isInvalidKey) && keys.length > 1) {
             recordKeyFailure(keyIdx, lastError)
-            console.warn(`[Gemini Transcribe] Key #${keyIdx + 1} hit 429 rate limit. Rotating immediately to next fleet key.`)
+            console.warn(`[Gemini Transcribe] Key #${keyIdx + 1} hit ${is429 ? '429 rate limit' : 'invalid key'}. Rotating immediately to next fleet key.`)
             break
           }
+
+          if (is503OrTimeout) {
+            // Model is currently overloaded or stalled across Google — do not repeat this model on subsequent keys in this call.
+            degradedModelsForCall.add(modelName)
+          }
+        }
+      }
+
+      // If we already captured a valid transcript on this key (even if flagged potentially incomplete),
+      // return it immediately rather than looping through remaining keys.
+      if (bestIncompleteResult) {
+        recordKeySuccess(bestIncompleteResult.keyIndex, bestIncompleteResult.latencyMs)
+        recordModelSuccess(bestIncompleteResult.model, bestIncompleteResult.latencyMs)
+        return {
+          text: bestIncompleteResult.text,
+          language: bestIncompleteResult.language,
+          model: bestIncompleteResult.model,
+          keyIndex: bestIncompleteResult.keyIndex
         }
       }
     } catch (uploadErr) {
@@ -683,6 +755,17 @@ export async function transcribeAudioBufferWithGemini(
     }
   }
 
-  throw lastError || new Error('All Gemini API keys and models failed to transcribe audio.')
+  if (bestIncompleteResult) {
+    recordKeySuccess(bestIncompleteResult.keyIndex, bestIncompleteResult.latencyMs)
+    recordModelSuccess(bestIncompleteResult.model, bestIncompleteResult.latencyMs)
+    return {
+      text: bestIncompleteResult.text,
+      language: bestIncompleteResult.language,
+      model: bestIncompleteResult.model,
+      keyIndex: bestIncompleteResult.keyIndex
+    }
+  }
+
+  throw lastError || new Error('All Gemini API keys and models timed out or failed to transcribe audio.')
 }
 

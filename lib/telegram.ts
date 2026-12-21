@@ -1035,7 +1035,8 @@ export async function sendTelegramMessage(
     const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000)
     })
     const data = await res.json()
     if (!res.ok || !data.ok) {
@@ -1047,7 +1048,8 @@ export async function sendTelegramMessage(
         const retryRes = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15_000)
         })
         const retryData = await retryRes.json()
         return { success: retryRes.ok && retryData.ok, messageId: retryData.result?.message_id }
@@ -1067,7 +1069,8 @@ export async function deleteTelegramMessage(chatId: string | number, messageId: 
     const res = await fetch(`${getTelegramApiBase()}/bot${token}/deleteMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, message_id: messageId })
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+      signal: AbortSignal.timeout(10_000)
     })
     return res.ok
   } catch {
@@ -1099,7 +1102,8 @@ export async function editTelegramMessage(
     const res = await fetch(`${getTelegramApiBase()}/bot${token}/editMessageText`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000)
     })
     return res.ok
   } catch (err) {
@@ -1508,7 +1512,8 @@ export async function sendTelegramChatAction(
     await fetch(`${getTelegramApiBase()}/bot${token}/sendChatAction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, action })
+      body: JSON.stringify({ chat_id: chatId, action }),
+      signal: AbortSignal.timeout(5_000)
     })
     return true
   } catch {
@@ -1608,7 +1613,8 @@ export async function sendTelegramDocument(
   try {
     const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendDocument`, {
       method: 'POST',
-      body: formData
+      body: formData,
+      signal: AbortSignal.timeout(20_000)
     })
     return res.ok
   } catch (err) {
@@ -1876,9 +1882,12 @@ export async function handleTelegramAudioUpload(params: {
     }
   }
 
+  const jobStartedAt = Date.now()
+  const TELEGRAM_JOB_BUDGET_MS = 180_000 // Stay well under Vercel 300s maxDuration so cleanup & error replies always execute
+
   try {
     const fileInfoRes = await fetch(`${apiBase}/bot${token}/getFile?file_id=${encodeURIComponent(params.fileId)}`, {
-      signal: AbortSignal.timeout(30_000)
+      signal: AbortSignal.timeout(20_000)
     })
     // 4. Resolve download URL from Telegram
     const fileInfo = await fileInfoRes.json()
@@ -1895,7 +1904,7 @@ export async function handleTelegramAudioUpload(params: {
 
     // 5. Download binary media buffer
     const audioRes = await fetch(`${apiBase}/file/bot${token}/${filePath}`, {
-      signal: AbortSignal.timeout(120_000)
+      signal: AbortSignal.timeout(45_000)
     })
     if (!audioRes.ok) {
       throw new Error(`Failed to download audio from Telegram (HTTP ${audioRes.status})`)
@@ -1923,10 +1932,11 @@ export async function handleTelegramAudioUpload(params: {
       extractedDuration = extracted.durationSeconds || 0
     }
 
-    // 6. Transcribe with Gemini across key fleet
+    // 6. Transcribe with Gemini across key fleet within strict serverless deadline budget
     const configuredKeys = getConfiguredKeys()
     const keySeed = params.updateId ?? params.replyToMessageId ?? Date.now()
     const preferredKeyIndex = configuredKeys.length > 0 ? Math.abs(keySeed) % configuredKeys.length : 0
+    const remainingBudgetMs = Math.max(25_000, TELEGRAM_JOB_BUDGET_MS - (Date.now() - jobStartedAt))
 
     const { text, language, model, keyIndex } = await transcribeAudioBufferWithGemini(
       uploadBuffer,
@@ -1934,7 +1944,8 @@ export async function handleTelegramAudioUpload(params: {
       uploadFileName,
       {
         preferredKeyIndex,
-        durationSeconds: params.durationSeconds || extractedDuration || undefined
+        durationSeconds: params.durationSeconds || extractedDuration || undefined,
+        maxTotalMs: remainingBudgetMs
       }
     )
 
@@ -1959,6 +1970,7 @@ export async function handleTelegramAudioUpload(params: {
     const actualKeyIndex = typeof keyIndex === 'number' ? keyIndex : preferredKeyIndex
     const ext = fileName.split('.').pop()?.toLowerCase() || 'audio'
     const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
+    const totalLatencyMs = Date.now() - jobStartedAt
 
     const saveToDb = async () => {
       const dbUser = await dbUserPromise
@@ -1984,6 +1996,7 @@ export async function handleTelegramAudioUpload(params: {
             fileSizeBytes: rawBuffer.length,
             durationSeconds,
             wordCount,
+            latencyMs: totalLatencyMs,
             status: 'success'
           }
         }).catch((e) => console.error('[Telegram DB Sync] Usage metric save error:', e))
@@ -2007,10 +2020,7 @@ export async function handleTelegramAudioUpload(params: {
 
     return true
   } catch (err) {
-    await loadingPromise
-    if (loadingMsgId) {
-      await deleteTelegramMessage(params.chatId, loadingMsgId)
-    }
+    await clearLoading().catch(() => {})
     console.error('[Telegram Audio Handler] Failed:', err)
     const errText = err instanceof Error ? err.message : String(err)
     await sendTelegramResponse(
@@ -2071,6 +2081,7 @@ export async function handleTelegramYouTubeLink(params: {
   const loadingMsgId = loading.messageId
   await sendTelegramChatAction(params.chatId, 'typing')
 
+  const jobStartedAt = Date.now()
   try {
     let text = ''
     let language = 'auto'
@@ -2101,6 +2112,7 @@ export async function handleTelegramYouTubeLink(params: {
       const configuredKeys = getConfiguredKeys()
       const keySeed = params.updateId ?? params.replyToMessageId ?? Date.now()
       const preferredKeyIndex = configuredKeys.length > 0 ? Math.abs(keySeed) % configuredKeys.length : 0
+      const remainingBudgetMs = Math.max(25_000, 180_000 - (Date.now() - jobStartedAt))
 
       const geminiResult = await transcribeAudioBufferWithGemini(
         extracted.buffer,
@@ -2108,7 +2120,8 @@ export async function handleTelegramYouTubeLink(params: {
         extracted.displayName,
         {
           preferredKeyIndex,
-          durationSeconds
+          durationSeconds,
+          maxTotalMs: remainingBudgetMs
         }
       )
       text = geminiResult.text

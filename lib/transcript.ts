@@ -959,8 +959,10 @@ export function checkTranscriptIncompleteness(
   const hasSentenceTerminator = /[.!?។៕]["')\]]?\s*$/.test(cleanText) && !/\.{2,}\s*$/.test(cleanText) && !/…\s*$/.test(cleanText)
   const endsWithPunctuationCliffhanger = /[,\-—–:]\s*$/s.test(cleanText) || /\.{2,}\s*$/s.test(cleanText) || /…\s*$/s.test(cleanText)
 
-  // Strict dangling particles that cannot end a sentence (e.g. "which are oriented", "turn into")
-  const endsWithStrictParticle = /\b(?:the|a|an|and|or|but|of|into|onto|with|during|their|my|your|its|our|are|is|was|were|be|been|being)\s*[.!?]?$/i.test(cleanText)
+  // Strict dangling determiners/conjunctions that cannot end a complete sentence even with punctuation.
+  // Common spoken endings like "do it with.", "where it is.", "made of." are valid when punctuated,
+  // and are still caught by endsWithUnpunctuatedDanglingWord below when cut off without terminal punctuation.
+  const endsWithStrictParticle = /\b(?:the|a|an|and|or|but|during|their|my|your|its|our)\s*[.!?]?$/i.test(cleanText)
 
   // Dangling words when NO valid sentence terminator (speech cut mid-thought before punctuation)
   const endsWithUnpunctuatedDanglingWord = !hasSentenceTerminator && (
