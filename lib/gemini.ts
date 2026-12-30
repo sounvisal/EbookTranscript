@@ -520,6 +520,8 @@ export async function transcribeAudioBufferWithGemini(
     maxTotalMs?: number
     accuracyMode?: 'fast' | 'accurate'
     khmerVerifyPass?: boolean
+    languagePreference?: 'auto' | 'khmer' | 'english' | 'bilingual'
+    speakerDiarization?: boolean
     customVocabulary?: string[]
     replacements?: KhmerReplacementRule[]
   }
@@ -556,18 +558,33 @@ export async function transcribeAudioBufferWithGemini(
     : [operations.model, ...getConfiguredModels().filter((m) => m !== operations.model)]
 
   const vocabTerms = (options?.customVocabulary || []).map((v) => v.trim()).filter(Boolean)
+  const langPref = options?.languagePreference || 'auto'
+  let langInstruction = '1. AUTOMATIC LANGUAGE DETECTION: Detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".'
+  if (langPref === 'khmer') {
+    langInstruction = '1. LANGUAGE REQUIREMENT: The spoken audio is in Khmer (ភាសាខ្មែរ). Transcribe strictly in natural standard Khmer script (អក្សរខ្មែរ) and set language to "Khmer".'
+  } else if (langPref === 'english') {
+    langInstruction = '1. LANGUAGE REQUIREMENT: The spoken audio is in English. Transcribe strictly in English with natural punctuation and capitalization, and set language to "English".'
+  } else if (langPref === 'bilingual') {
+    langInstruction = '1. LANGUAGE REQUIREMENT: The spoken audio is bilingual Khmer and English mixed speech. Transcribe Khmer portions in standard Khmer script and English portions/loanwords in English. Set language to "Khmer / English".'
+  }
+
   const promptParts = [
     'You are an expert native Cambodian (Khmer / ភាសាខ្មែរ) and English audio transcription AI specialized in high-accuracy verbatim speech recognition and noisy audio extraction.',
     'Listen carefully to the entire audio from the very beginning to the absolute end.',
-    '1. AUTOMATIC LANGUAGE DETECTION: Detect the spoken language. If the audio is in Khmer, set language to "Khmer". If in English, set language to "English". If bilingual mixed speech, set language to "Khmer / English".',
+    langInstruction,
     '2. VERBATIM KHMER ACCURACY & STANDARD ORTHOGRAPHY: Transcribe every spoken word accurately in standard modern Khmer script (អក្សរខ្មែរ, Chuon Nath orthography). Pay close attention to Khmer consonants, subscripts (ជើង), vowels, and phonetic homophones so words match the real spoken meaning (e.g. distinguish អ្នក vs នាក់, វាកំពុង vs វាំពុង, រារាំង vs ជារាំង, បន្លឺ vs បើលឺ, ឦសាន vs អេសាន, អប្បបរមា vs អបបរមា, ព្រលឹម vs ប្រលឹម, សង់ទីម៉ែត្រ vs សីទីម៉ែត្រ). Never produce invalid doubled subscripts. Do NOT put spaces between every individual Khmer word—join words continuously within phrases (e.g. "ធ្លាប់ឃើញវីដេអូទឹកសមុទ្រ"), using spaces only at natural clause/phrase pauses, after sentence punctuation (។), and around English words or numbers. Attach punctuation (។, ៗ, ?, !) directly with no space before it.',
     '3. HIGH-SENSITIVITY: Transcribe verbatim even with background music, sound effects, noise, quiet speech, singing, or fast speaking.',
     '4. COMPLETE RECORDING CONTINUITY & COMPILATIONS: Transcribe the entire duration verbatim from start to finish without stopping. For compilations or countdowns (e.g. "Number 10" down to "Number 1" or Khmer countdowns), you MUST transcribe all entries completely all the way through the final #1 item and conclusion without stopping at intermediate pauses.',
     '5. CLEAN PARAGRAPH STRUCTURE: Organize the spoken narrative into clean, well-spaced paragraphs separated by blank lines (\\n\\n). Group coherent sentences or thoughts together (every 2-4 sentences per paragraph) instead of outputting one single unbroken wall of text. For storytelling, dialogue, or news commentary, begin a new paragraph whenever the topic, scene, or speaker shifts.'
   ]
+  if (options?.speakerDiarization) {
+    promptParts.push(
+      '6. SPEAKER DIARIZATION: Differentiate distinct speakers across the recording. Prefix each speaker turn with consistent labels (e.g. "Speaker 1: ...", "Speaker 2: ..."). Start a new paragraph when the speaker changes.'
+    )
+  }
   if (vocabTerms.length > 0) {
     promptParts.push(
-      `6. CUSTOM GLOSSARY & DOMAIN TERMS: Pay special attention to these exact spellings when heard in speech: ${vocabTerms.map((v) => `"${v}"`).join(', ')}.`
+      `7. CUSTOM GLOSSARY & DOMAIN TERMS: Pay special attention to these exact spellings when heard in speech: ${vocabTerms.map((v) => `"${v}"`).join(', ')}.`
     )
   }
   promptParts.push(
@@ -1178,4 +1195,97 @@ export async function proofreadKhmerOrthography(
 
   return { text: preCleanedText, segments: preCleanedSegments }
 }
+
+/**
+ * Translates a completed transcript into natural Khmer or English while preserving paragraph breaks and speaker labels.
+ */
+export async function translateTranscriptWithGemini(
+  text: string,
+  targetLanguage: 'Khmer' | 'English',
+  options?: {
+    preferredKeyIndex?: number
+    timeoutMs?: number
+    replacements?: KhmerReplacementRule[]
+  }
+): Promise<string | null> {
+  const cleanSource = text.trim()
+  if (!cleanSource) return null
+
+  const keys = getConfiguredKeys()
+  if (keys.length === 0) return null
+
+  const { getOptimalKeyOrder, getOptimalModelOrder } = await import('./fleet')
+  const orderedKeys = getOptimalKeyOrder(options?.preferredKeyIndex, keys).slice(0, 3)
+  const candidateModels = getOptimalModelOrder(undefined, { preferAccuracy: true }).slice(0, 3)
+
+  const targetInstructions = targetLanguage === 'Khmer'
+    ? 'Translate accurately and naturally into standard modern Cambodian Khmer (ភាសាខ្មែរ, Chuon Nath orthography). Join Khmer words continuously within phrases (do NOT put spaces between every single Khmer word; use spaces only at clause breaks, after ។, and around English words/numbers).'
+    : 'Translate accurately and naturally into fluent, idiomatic English.'
+
+  const prompt = [
+    `You are an expert Khmer ↔ English translator.`,
+    targetInstructions,
+    'Preserve paragraph breaks (\\n\\n) and any speaker labels (e.g. "Speaker 1:"). Do NOT omit sentences or add commentary.',
+    'Return ONLY the translated text directly (no markdown fences, no intro or notes).',
+    '',
+    'Transcript:',
+    cleanSource
+  ].join('\n')
+
+  const host = getGeminiApiHost()
+  const hosts = host !== 'generativelanguage.googleapis.com'
+    ? [host, 'generativelanguage.googleapis.com']
+    : [host]
+  const deadlineAt = Date.now() + Math.max(8_000, options?.timeoutMs ?? 25_000)
+
+  for (const { key: apiKey } of orderedKeys) {
+    if (Date.now() >= deadlineAt - 2_000) break
+    const cleanKey = apiKey.trim().replace(/["'\r\n]/g, '')
+
+    for (const rawModel of candidateModels) {
+      if (Date.now() >= deadlineAt - 2_000) break
+      const modelName = cleanGeminiModelName(rawModel) || DEFAULT_GEMINI_MODELS[0]
+      const payloadBody = JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+        generationConfig: buildGeminiGenerationConfig(modelName)
+      })
+
+      for (const targetHost of hosts) {
+        const remaining = deadlineAt - Date.now()
+        if (remaining <= 2_000) break
+        const isLastHost = targetHost === hosts[hosts.length - 1]
+        try {
+          const res = await fetch(`https://${targetHost}/${GEMINI_API_VERSION}/models/${modelName}:generateContent`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-client': GEMINI_API_CLIENT,
+              'x-goog-api-key': cleanKey
+            },
+            body: payloadBody,
+            signal: AbortSignal.timeout(Math.min(!isLastHost ? 12_000 : 20_000, remaining))
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) {
+            const isProxyGatewayError = !isLastHost && (!data.error?.message || res.status === 502 || res.status === 504 || res.status >= 520)
+            if (isProxyGatewayError) continue
+            break
+          }
+          const translated = extractTextFromGenerateContentResponse(data).trim()
+          if (translated) {
+            return targetLanguage === 'Khmer'
+              ? cleanKhmerText(translated, options?.replacements)
+              : translated
+          }
+        } catch {
+          if (isLastHost) break
+        }
+      }
+    }
+  }
+
+  return null
+}
+
 

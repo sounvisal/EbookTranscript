@@ -7,11 +7,19 @@
 
 import { prisma } from './prisma'
 import { getOperationsSettings } from './operations'
-import { transcribeAudioBufferWithGemini } from './gemini'
+import { transcribeAudioBufferWithGemini, translateTranscriptWithGemini } from './gemini'
 import { extractYouTubeMedia, extractYouTubeTranscript } from './youtube'
 import { getConfiguredKeys } from './geminiConfig'
-import { cleanKhmerText, countTranscriptWords, normalizeKhmerSpacing } from './transcript'
+import { cleanKhmerText, countTranscriptWords, getPlainTranscriptText, normalizeKhmerSpacing } from './transcript'
 import { extractSpeechAudio } from './audio'
+import { checkUserQuota } from './quota'
+import { parseTelegramCaptionCommands } from './telegramCaptions'
+import {
+  createTelegramLinkChallenge,
+  getLinkedWebAccountForTelegram,
+  isShadowTelegramEmail,
+  unlinkTelegramByTelegramId
+} from './telegramLink'
 import {
   addKhmerReplacementRule,
   addKhmerVocabularyTerm,
@@ -924,14 +932,36 @@ export async function getOrCreateTelegramUser(sender: TelegramSenderInfo) {
   const displayName = fullName || sender.username || `Telegram User (${senderIdStr})`
 
   try {
+    // 1. Always prefer an explicitly linked Telegram Account (e.g. linked to a Google/email Web account via /link)
     let user = await prisma.user.findFirst({
       where: {
-        OR: [
-          { email },
-          { accounts: { some: { provider: 'telegram', providerAccountId: senderIdStr } } }
-        ]
+        accounts: { some: { provider: 'telegram', providerAccountId: senderIdStr } }
       }
     })
+
+    // 2. Fallback to existing shadow Telegram user by email, and ensure the telegram Account record exists
+    if (!user) {
+      user = await prisma.user.findFirst({
+        where: { email }
+      })
+      if (user) {
+        await prisma.account.upsert({
+          where: {
+            provider_providerAccountId: {
+              provider: 'telegram',
+              providerAccountId: senderIdStr
+            }
+          },
+          update: { userId: user.id },
+          create: {
+            userId: user.id,
+            type: 'oauth',
+            provider: 'telegram',
+            providerAccountId: senderIdStr
+          }
+        }).catch(() => {})
+      }
+    }
 
     if (!user) {
       user = await prisma.user.create({
@@ -990,12 +1020,12 @@ export const TELEGRAM_MAIN_KEYBOARD = {
 }
 
 /**
- * Simplified 2-button reply keyboard for Team Members
+ * Compact 4-button reply keyboard for Team Members
  */
 export const TELEGRAM_TEAM_KEYBOARD = {
   keyboard: [
-    [{ text: '🎙️ Audio Transcribe' }],
-    [{ text: '🌐 Open Web App' }]
+    [{ text: '🎙️ Audio Transcribe' }, { text: '📜 My History' }],
+    [{ text: '📊 My Usage' }, { text: '🔗 Link Web Account' }]
   ],
   resize_keyboard: true,
   is_persistent: false
@@ -1144,7 +1174,10 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
     `3️⃣ <b>Upload Video File:</b> Send an MP4 or MOV file to extract spoken dialogue.`,
     `4️⃣ <b>Paste YouTube Link:</b> Send any YouTube or Shorts URL for instant transcript extraction.`,
     '',
-    `⚡ <i>Audio & video are processed by Signal AI speech engine and automatically synchronized to your Cloud Web History.</i>`,
+    `✨ <b>Pro Tip — Caption Commands on Upload:</b>`,
+    `Add a caption to any audio/video: <code>khmer</code>, <code>english</code>, <code>fast</code>, <code>accurate</code>, <code>speakers</code>, <code>translate kh</code>, or <code>translate en</code>.`,
+    '',
+    `⚡ <i>Link your Web account with <code>/link</code> so every Telegram transcript syncs into your Web History.</i>`,
     `💡 <i>Files up to ${getTelegramMaxFileSizeMb()} MB are supported directly in this chat. For larger files up to 2 GB, use the Web App.</i>`
   ].join('\n')
 
@@ -1154,21 +1187,451 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
       { text: '📖 Khmer Glossary', callback_data: 'khmer:glossary' }
     ],
     [
+      { text: '📜 My History', callback_data: 'user:history' },
+      { text: '🔗 Link Web Account', callback_data: 'user:link' }
+    ],
+    [
       { text: '🌐 Open Web App', url: 'https://ebook-transcript.vercel.app' },
-      ...(isAdmin ? [{ text: '📊 Live Stats', callback_data: 'stats' }] : [])
+      ...(isAdmin ? [{ text: '📊 Live Stats', callback_data: 'stats' }] : [{ text: '📊 My Usage', callback_data: 'user:usage' }])
     ]
   ]
 
   return sendTelegramResponse(chatId, message, inlineKeyboard, true)
 }
 
+function formatCambodiaShortDate(date: Date): string {
+  const local = new Date(date.getTime() + 7 * 3600000)
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const hh = local.getUTCHours()
+  const mm = String(local.getUTCMinutes()).padStart(2, '0')
+  const ampm = hh >= 12 ? 'PM' : 'AM'
+  const h12 = hh % 12 === 0 ? 12 : hh % 12
+  return `${months[local.getUTCMonth()]} ${local.getUTCDate()}, ${h12}:${mm} ${ampm}`
+}
+
+function formatShortDuration(seconds?: number | null): string {
+  const sec = Math.max(0, Math.round(seconds || 0))
+  if (!sec) return '—'
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return m > 0 ? `${m}m ${s}s` : `${s}s`
+}
+
+async function resolveTelegramUserKhmerScope(chatId: string | number, sender?: TelegramSenderInfo) {
+  const isAdmin = isChatIdAdmin(chatId)
+  if (isAdmin) {
+    return resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin: true })
+  }
+  const linked = await getLinkedWebAccountForTelegram(sender?.id ?? chatId).catch(() => ({ linked: false as const, user: null }))
+  if (linked.linked && linked.user) {
+    return resolveKhmerPrefsScope({ userId: linked.user.id, telegramChatId: chatId, isAdmin: false })
+  }
+  return resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin: false })
+}
+
+export async function handleTelegramLinkCommand(
+  chatId: string | number,
+  sender: TelegramSenderInfo,
+  forceNewLink: boolean = false
+): Promise<boolean> {
+  const tgUserId = sender.id || chatId
+  const linkedStatus = await getLinkedWebAccountForTelegram(tgUserId)
+
+  if (linkedStatus.linked && linkedStatus.user && !forceNewLink) {
+    const email = linkedStatus.user.email || 'Connected Web Account'
+    const message = [
+      `🔗 <b>TELEGRAM ACCOUNT LINKED</b>`,
+      '',
+      `✅ Connected to: <code>${escapeHtml(email)}</code>`,
+      '',
+      `All your Telegram uploads automatically save into your Web Dashboard &amp; History, and <code>/history</code> &amp; <code>/search</code> show both Web and Telegram transcripts.`,
+      '',
+      `💡 <i>Need to switch accounts? Tap Re-link or send <code>/unlink</code>.</i>`
+    ].join('\n')
+
+    return sendTelegramResponse(
+      chatId,
+      message,
+      [
+        [{ text: '🌐 Open Web History', url: 'https://ebook-transcript.vercel.app/history' }],
+        [
+          { text: '🔄 Re-link Account', callback_data: 'user:link:relink' },
+          { text: '🔓 Unlink', callback_data: 'user:unlink' }
+        ]
+      ],
+      false
+    )
+  }
+
+  const displayName = [sender.first_name, sender.last_name].filter(Boolean).join(' ').trim() || sender.username || `Telegram User (${tgUserId})`
+  const challenge = await createTelegramLinkChallenge({
+    telegramUserId: tgUserId,
+    chatId,
+    username: sender.username,
+    displayName
+  })
+
+  const message = [
+    `🔗 <b>LINK TELEGRAM TO WEB ACCOUNT</b>`,
+    '',
+    `Connect your Telegram chat to your Signal Web account (Google or Email) so all past and future transcripts sync directly to your Web History.`,
+    '',
+    `<b>Option 1 — 1-Tap Connect (Fastest):</b>`,
+    `Tap the button below while signed in on the Web App.`,
+    '',
+    `<b>Option 2 — 6-Digit Code:</b>`,
+    `Open <code>https://ebook-transcript.vercel.app/link-telegram</code> and enter:`,
+    `🔑 Code: <code>${challenge.code}</code>`,
+    '',
+    `⏱ <i>Link &amp; code expire in ${challenge.expiresMinutes} minutes and can only be used once.</i>`
+  ].join('\n')
+
+  return sendTelegramResponse(
+    chatId,
+    message,
+    [
+      [{ text: '🔗 Connect Web Account (1-Tap)', url: challenge.url }]
+    ],
+    false
+  )
+}
+
+export async function handleTelegramUnlinkCommand(
+  chatId: string | number,
+  sender: TelegramSenderInfo
+): Promise<boolean> {
+  const tgUserId = sender.id || chatId
+  const unlinked = await unlinkTelegramByTelegramId(tgUserId)
+  if (!unlinked) {
+    return sendTelegramResponse(
+      chatId,
+      `ℹ️ Your Telegram chat is not currently linked to a Web account. Send <code>/link</code> anytime to connect one.`,
+      [[{ text: '🔗 Link Web Account', callback_data: 'user:link' }]],
+      false
+    )
+  }
+
+  return sendTelegramResponse(
+    chatId,
+    [
+      `🔓 <b>Telegram Account Unlinked</b>`,
+      '',
+      `Your past synced transcripts remain safe in your Web History. Future Telegram uploads will stay separate until you run <code>/link</code> again.`
+    ].join('\n'),
+    [[{ text: '🔗 Link Again', callback_data: 'user:link' }]],
+    false
+  )
+}
+
+export async function handleTelegramHistoryCommand(
+  chatId: string | number,
+  sender: TelegramSenderInfo,
+  page: number = 0,
+  messageId?: number
+): Promise<boolean> {
+  const user = await getOrCreateTelegramUser(sender)
+  if (!user) {
+    return sendTelegramResponse(chatId, `⚠️ Unable to load your history right now. Please try again shortly.`, undefined, false)
+  }
+
+  const pageSize = 5
+  const safePage = Math.max(0, Math.floor(page))
+
+  const [totalCount, items] = await Promise.all([
+    prisma.transcript.count({ where: { userId: user.id } }),
+    prisma.transcript.findMany({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+      skip: safePage * pageSize,
+      take: pageSize,
+      select: {
+        id: true,
+        filename: true,
+        source: true,
+        language: true,
+        duration: true,
+        createdAt: true,
+        text: true
+      }
+    })
+  ])
+
+  const isLinked = !isShadowTelegramEmail(user.email)
+
+  if (totalCount === 0) {
+    const emptyMsg = [
+      `📜 <b>YOUR TRANSCRIPT HISTORY</b>`,
+      '',
+      `<i>No transcripts found yet.</i>`,
+      `Send any voice note, MP3, MP4, or YouTube link here to get started!`,
+      !isLinked ? `\n💡 <i>Already have transcripts on the Web App? Send <code>/link</code> to sync them here.</i>` : ''
+    ].filter(Boolean).join('\n')
+
+    return sendTelegramResponse(
+      chatId,
+      emptyMsg,
+      !isLinked ? [[{ text: '🔗 Link Web Account', callback_data: 'user:link' }]] : [[{ text: '🌐 Open Web History', url: 'https://ebook-transcript.vercel.app/history' }]],
+      false
+    )
+  }
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize))
+  const clampedPage = Math.min(safePage, totalPages - 1)
+  const startNum = clampedPage * pageSize + 1
+
+  const lines: string[] = [
+    `📜 <b>YOUR RECENT TRANSCRIPTS</b> (${totalCount} total · Page ${clampedPage + 1}/${totalPages})`,
+    isLinked ? `🔗 <i>Synced with <code>${escapeHtml(user.email || '')}</code></i>` : `💡 <i>Send <code>/link</code> to sync with Web History</i>`,
+    ''
+  ]
+
+  const keyboard: Array<Array<TelegramInlineKeyboardButton>> = []
+
+  items.forEach((item, idx) => {
+    const num = startNum + idx
+    const title = (item.filename || item.source || 'Transcript').slice(0, 34)
+    const plain = getPlainTranscriptText(item.text).replace(/\s+/g, ' ').trim()
+    const snippet = plain.length > 68 ? plain.slice(0, 68) + '…' : plain
+    const langTag = item.language && item.language !== 'auto' ? ` · ${item.language}` : ''
+    const durTag = formatShortDuration(item.duration)
+    const dateTag = formatCambodiaShortDate(item.createdAt)
+
+    lines.push(
+      `<b>${num}.</b> <code>${escapeHtml(title)}</code>`,
+      `   ⏱ ${durTag}${escapeHtml(langTag)} · ${dateTag}`,
+      snippet ? `   <i>"${escapeHtml(snippet)}"</i>` : ''
+    )
+
+    keyboard.push([
+      { text: `📄 #${num} Read`, callback_data: `hist:view:${item.id}` },
+      { text: `⬇️ #${num} .txt`, callback_data: `hist:doc:${item.id}` }
+    ])
+  })
+
+  const navRow: TelegramInlineKeyboardButton[] = []
+  if (clampedPage > 0) navRow.push({ text: '⬅️ Newer', callback_data: `hist:page:${clampedPage - 1}` })
+  if (clampedPage + 1 < totalPages) navRow.push({ text: 'Older ➡️', callback_data: `hist:page:${clampedPage + 1}` })
+  if (navRow.length > 0) keyboard.push(navRow)
+
+  keyboard.push(
+    isLinked
+      ? [{ text: '🌐 Open Web History', url: 'https://ebook-transcript.vercel.app/history' }]
+      : [{ text: '🔗 Link Web Account', callback_data: 'user:link' }, { text: '📊 My Usage', callback_data: 'user:usage' }]
+  )
+
+  lines.push('', `🔎 <i>Tip: Search anytime with <code>/search keyword</code></i>`)
+
+  const message = lines.filter((l, i, a) => !(l === '' && a[i - 1] === '')).join('\n')
+  if (messageId) {
+    const edited = await editTelegramMessage(chatId, messageId, message, keyboard)
+    if (edited) return true
+  }
+  return sendTelegramResponse(chatId, message, keyboard, false)
+}
+
+export async function handleTelegramHistoryItemAction(
+  chatId: string | number,
+  sender: TelegramSenderInfo,
+  transcriptId: string,
+  mode: 'view' | 'doc'
+): Promise<boolean> {
+  const user = await getOrCreateTelegramUser(sender)
+  if (!user) return false
+
+  // Strict ownership check: users can only read or download their own transcripts
+  const record = await prisma.transcript.findFirst({
+    where: { id: transcriptId, userId: user.id },
+    select: { id: true, filename: true, source: true, text: true }
+  })
+
+  if (!record) {
+    return sendTelegramResponse(chatId, `⚠️ Transcript not found or no longer available.`, undefined, false)
+  }
+
+  const plainText = formatCleanParagraphs(getPlainTranscriptText(record.text))
+  const baseName = (record.filename || record.source || 'transcript').replace(/\.[^/.]+$/, '').replace(/[<>:"/\\|?*]/g, '').trim() || 'transcript'
+  const docName = `${baseName}_transcript.txt`
+
+  if (mode === 'doc') {
+    return sendTelegramDocument(chatId, docName, plainText)
+  }
+
+  return deliverCleanTelegramTranscript({
+    chatId,
+    formattedText: plainText,
+    docName
+  })
+}
+
+export async function handleTelegramSearchCommand(
+  chatId: string | number,
+  sender: TelegramSenderInfo,
+  rawQuery: string
+): Promise<boolean> {
+  const query = rawQuery.trim()
+  if (!query) {
+    return sendTelegramResponse(
+      chatId,
+      [
+        `🔎 <b>SEARCH YOUR TRANSCRIPTS</b>`,
+        '',
+        `Send <code>/search</code> followed by any Khmer or English word or filename:`,
+        `• <code>/search រតនគិរី</code>`,
+        `• <code>/search December</code>`
+      ].join('\n'),
+      [[{ text: '📜 Recent History', callback_data: 'user:history' }]],
+      false
+    )
+  }
+
+  const user = await getOrCreateTelegramUser(sender)
+  if (!user) {
+    return sendTelegramResponse(chatId, `⚠️ Unable to search right now. Please try again.`, undefined, false)
+  }
+
+  const matches = await prisma.transcript.findMany({
+    where: {
+      userId: user.id,
+      OR: [
+        { filename: { contains: query, mode: 'insensitive' } },
+        { text: { contains: query, mode: 'insensitive' } }
+      ]
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 5,
+    select: {
+      id: true,
+      filename: true,
+      source: true,
+      language: true,
+      duration: true,
+      createdAt: true,
+      text: true
+    }
+  })
+
+  if (matches.length === 0) {
+    return sendTelegramResponse(
+      chatId,
+      `🔎 No transcripts matched <code>${escapeHtml(query)}</code>.\n\n<i>Try a shorter keyword or run <code>/history</code> to browse recent files.</i>`,
+      [[{ text: '📜 Recent History', callback_data: 'user:history' }]],
+      false
+    )
+  }
+
+  const lowerQuery = query.toLowerCase()
+  const lines: string[] = [
+    `🔎 <b>SEARCH RESULTS FOR:</b> <code>${escapeHtml(query)}</code> (${matches.length} found)`,
+    ''
+  ]
+  const keyboard: Array<Array<TelegramInlineKeyboardButton>> = []
+
+  matches.forEach((item, idx) => {
+    const num = idx + 1
+    const title = (item.filename || item.source || 'Transcript').slice(0, 34)
+    const plain = getPlainTranscriptText(item.text).replace(/\s+/g, ' ').trim()
+    const matchIdx = plain.toLowerCase().indexOf(lowerQuery)
+    let snippet = plain.slice(0, 80)
+    if (matchIdx >= 0) {
+      const start = Math.max(0, matchIdx - 28)
+      const end = Math.min(plain.length, matchIdx + query.length + 45)
+      snippet = `${start > 0 ? '…' : ''}${plain.slice(start, end)}${end < plain.length ? '…' : ''}`
+    } else if (plain.length > 80) {
+      snippet += '…'
+    }
+
+    lines.push(
+      `<b>${num}.</b> <code>${escapeHtml(title)}</code> · ${formatCambodiaShortDate(item.createdAt)}`,
+      `   <i>"${escapeHtml(snippet)}"</i>`
+    )
+    keyboard.push([
+      { text: `📄 #${num} Read`, callback_data: `hist:view:${item.id}` },
+      { text: `⬇️ #${num} .txt`, callback_data: `hist:doc:${item.id}` }
+    ])
+  })
+
+  keyboard.push([{ text: '📜 Full Recent History', callback_data: 'user:history' }])
+
+  return sendTelegramResponse(chatId, lines.join('\n'), keyboard, false)
+}
+
+export async function handleTelegramMyUsageCommand(
+  chatId: string | number,
+  sender: TelegramSenderInfo
+): Promise<boolean> {
+  const user = await getOrCreateTelegramUser(sender)
+  if (!user) {
+    return sendTelegramResponse(chatId, `⚠️ Unable to load usage right now. Please try again.`, undefined, false)
+  }
+
+  const now = new Date()
+  const localNow = new Date(now.getTime() + 7 * 3600000)
+  const localStart = new Date(Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate(), 0, 0, 0))
+  const startOfDayUtc = new Date(localStart.getTime() - 7 * 3600000)
+
+  const scope = await resolveTelegramUserKhmerScope(chatId, sender)
+  const [quota, todayAgg, totalTranscripts, khmerPrefs] = await Promise.all([
+    checkUserQuota(user.id, user.email, user.role),
+    prisma.usageMetric.aggregate({
+      where: { userId: user.id, createdAt: { gte: startOfDayUtc }, status: 'success' },
+      _count: { _all: true },
+      _sum: { durationSeconds: true }
+    }),
+    prisma.transcript.count({ where: { userId: user.id } }),
+    getKhmerPreferences(scope)
+  ])
+
+  const todayCount = todayAgg._count._all
+  const todayMinutes = Math.round(((todayAgg._sum.durationSeconds || 0) / 60) * 10) / 10
+  const isLinked = !isShadowTelegramEmail(user.email)
+
+  let quotaLines: string[]
+  if (quota.isAdmin) {
+    quotaLines = [
+      `👑 <b>Plan:</b> <code>Admin (Unlimited Quota)</code>`,
+      `⏱ <b>Used Today:</b> <code>${todayMinutes.toFixed(1)} min</code> (${todayCount} files)`
+    ]
+  } else {
+    const ratio = quota.limitMinutes > 0 ? Math.min(1, todayMinutes / quota.limitMinutes) : 0
+    const filled = Math.round(ratio * 10)
+    const bar = '▓'.repeat(filled) + '░'.repeat(10 - filled)
+    quotaLines = [
+      `⚡ <b>Daily Quota (UTC+7):</b> <code>${todayMinutes.toFixed(1)} / ${quota.limitMinutes} min</code>`,
+      `<code>[${bar}]</code> <b>${quota.remainingMinutes.toFixed(1)} min left</b>`,
+      `📂 <b>Files Today:</b> <code>${todayCount}</code> · Resets at midnight Cambodia time`
+    ]
+  }
+
+  const message = [
+    `📊 <b>YOUR USAGE &amp; ACCOUNT STATUS</b>`,
+    '',
+    ...quotaLines,
+    `📜 <b>Total Saved Transcripts:</b> <code>${totalTranscripts}</code>`,
+    `🎯 <b>Accuracy Mode:</b> <code>${khmerPrefs.accuracyMode === 'accurate' ? 'Khmer Accurate' : 'Fast'}</code>`,
+    `🔗 <b>Web Sync:</b> ${isLinked ? `✅ <code>${escapeHtml(user.email || '')}</code>` : '⚪ <i>Not linked yet (send <code>/link</code>)</i>'}`
+  ].join('\n')
+
+  const keyboard: Array<Array<TelegramInlineKeyboardButton>> = [
+    [
+      { text: '📜 My History', callback_data: 'user:history' },
+      { text: '🎯 Accuracy Mode', callback_data: 'khmer:mode' }
+    ],
+    isLinked
+      ? [{ text: '🌐 Open Web History', url: 'https://ebook-transcript.vercel.app/history' }]
+      : [{ text: '🔗 Link Web Account', callback_data: 'user:link' }]
+  ]
+
+  return sendTelegramResponse(chatId, message, keyboard, false)
+}
+
 export async function handleTelegramModeCommand(
   chatId: string | number,
   rawArgs: string = '',
-  messageId?: number
+  messageId?: number,
+  sender?: TelegramSenderInfo
 ): Promise<boolean> {
   const isAdmin = isChatIdAdmin(chatId)
-  const scope = resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin })
+  const scope = await resolveTelegramUserKhmerScope(chatId, sender)
   const args = rawArgs.trim().toLowerCase().split(/\s+/).filter(Boolean)
   let feedback = ''
 
@@ -1235,10 +1698,11 @@ export async function handleTelegramModeCommand(
 
 export async function handleTelegramGlossaryCommand(
   chatId: string | number,
-  rawArgs: string = ''
+  rawArgs: string = '',
+  sender?: TelegramSenderInfo
 ): Promise<boolean> {
   const isAdmin = isChatIdAdmin(chatId)
-  const scope = resolveKhmerPrefsScope({ telegramChatId: chatId, isAdmin })
+  const scope = await resolveTelegramUserKhmerScope(chatId, sender)
   const trimmed = rawArgs.trim()
   let feedback = ''
 
@@ -1336,8 +1800,10 @@ export async function handleTelegramWelcome(chatId: string | number): Promise<bo
       `• 🔄 <b>Run Daily Report:</b> Trigger on-demand 5:30 PM digest`,
       `• 🌐 <b>Open Admin Web:</b> Web Management Portal`,
       '',
-      `🎙️ <b>Instant Pocket Transcriber:</b>`,
-      `Send any audio, video, YouTube link, or hold the mic button to record a voice note for instant verbatim Khmer / English transcription!`,
+      `🎙️ <b>Instant Pocket Transcriber &amp; Tools:</b>`,
+      `• Send any audio, video, or voice note — optionally with caption commands (<code>khmer</code>, <code>english</code>, <code>fast</code>, <code>speakers</code>, <code>translate kh</code>, <code>translate en</code>)`,
+      `• <code>/link</code> — Sync Telegram transcripts with your Web History`,
+      `• <code>/history</code> · <code>/search word</code> · <code>/myusage</code> · <code>/mode</code> · <code>/glossary</code>`,
       '',
       `Tap any button below to begin ⬇️`
     ].join('\n')
@@ -1349,13 +1815,13 @@ export async function handleTelegramWelcome(chatId: string | number): Promise<bo
   const message = [
     `🎙️ <b>Welcome to Signal Audio Transcriber!</b>`,
     '',
-    `You can transcribe speech to text verbatim in Khmer and English directly in this chat.`,
+    `Transcribe speech to text verbatim in Khmer and English directly in this chat.`,
     '',
     `⚡ <b>How to Transcribe:</b>`,
     `1. <b>Voice Note:</b> Hold down the Telegram mic button to speak.`,
-    `2. <b>Audio File:</b> Tap 📎 and attach any MP3, M4A, WAV, OGG, or video file.`,
-    `3. <b>YouTube Link:</b> Paste any YouTube video or Shorts link directly into chat.`,
-    `4. <b>Instant Response:</b> Verbatim transcript with timestamps within seconds!`,
+    `2. <b>Audio / Video:</b> Tap 📎 and send MP3, M4A, WAV, OGG, or MP4.`,
+    `3. <b>Caption Commands:</b> Add <code>khmer</code>, <code>english</code>, <code>fast</code>, <code>speakers</code>, <code>translate kh</code>, or <code>translate en</code> as a caption.`,
+    `4. <b>Account &amp; History:</b> Use <code>/link</code> to sync with Web History, <code>/history</code>, <code>/search keyword</code>, or <code>/myusage</code>.`,
     '',
     `Tap the buttons below to begin ⬇️`
   ].join('\n')
@@ -1946,6 +2412,7 @@ export async function handleTelegramAudioUpload(params: {
   mimeType?: string
   fileSize?: number
   durationSeconds?: number
+  caption?: string
   sender?: TelegramSenderInfo
   replyToMessageId?: number
   updateId?: number
@@ -2016,6 +2483,10 @@ export async function handleTelegramAudioUpload(params: {
   // 3. Fire loading ack, getFile lookup, user lookup, and typing indicator in parallel
   const sizeMb = params.fileSize ? ` (${(params.fileSize / (1024 * 1024)).toFixed(1)} MB)` : ''
   const apiBase = getTelegramApiBase()
+  const captionDirectives = parseTelegramCaptionCommands(params.caption)
+  const directiveLine = captionDirectives.badges.length > 0
+    ? `⚙️ <i>${escapeHtml(captionDirectives.badges.join(' · '))}</i>`
+    : ''
   void sendTelegramChatAction(params.chatId, 'typing')
 
   // Run DB user lookup & Khmer preferences lookup in the background during download (never blocks start or delivery)
@@ -2023,8 +2494,8 @@ export async function handleTelegramAudioUpload(params: {
     console.error('[Telegram Audio Handler] Failed to get/create user:', err)
     return null
   })
-  const khmerPrefsPromise = getKhmerPreferences(
-    resolveKhmerPrefsScope({ telegramChatId: params.chatId, isAdmin: isChatIdAdmin(params.chatId) })
+  const khmerPrefsPromise = resolveTelegramUserKhmerScope(params.chatId, params.sender).then((scope) =>
+    getKhmerPreferences(scope)
   )
 
   let loadingMsgId: number | undefined
@@ -2033,9 +2504,10 @@ export async function handleTelegramAudioUpload(params: {
     [
       `🎙️ <b>Signal AI Speech Engine</b>`,
       `📁 <code>${escapeHtml(fileName)}</code>${sizeMb}`,
+      directiveLine,
       '',
       `⏳ <i>Downloading & transcribing...</i>`
-    ].join('\n'),
+    ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n'),
     undefined,
     false,
     params.replyToMessageId
@@ -2088,7 +2560,8 @@ export async function handleTelegramAudioUpload(params: {
 
     // 5b. Strip video tracks / compress oversized audio / apply gentle voice clarity filter in Accurate Mode
     const khmerPrefs = await khmerPrefsPromise
-    const useClarityFilter = khmerPrefs.accuracyMode === 'accurate' && khmerPrefs.audioClarityFilter
+    const effectiveAccuracyMode = captionDirectives.accuracyMode ?? khmerPrefs.accuracyMode
+    const useClarityFilter = effectiveAccuracyMode === 'accurate' && khmerPrefs.audioClarityFilter
     let uploadBuffer: Buffer = rawBuffer
     let uploadMimeType = mimeType
     let uploadFileName = fileName
@@ -2120,8 +2593,10 @@ export async function handleTelegramAudioUpload(params: {
         preferredKeyIndex,
         durationSeconds: params.durationSeconds || extractedDuration || undefined,
         maxTotalMs: remainingBudgetMs,
-        accuracyMode: khmerPrefs.accuracyMode,
-        khmerVerifyPass: khmerPrefs.khmerVerifyPass,
+        accuracyMode: effectiveAccuracyMode,
+        khmerVerifyPass: effectiveAccuracyMode === 'accurate' && khmerPrefs.khmerVerifyPass,
+        languagePreference: captionDirectives.languagePreference,
+        speakerDiarization: captionDirectives.speakerDiarization,
         customVocabulary: khmerPrefs.customVocabulary,
         replacements: khmerPrefs.replacements
       }
@@ -2141,13 +2616,24 @@ export async function handleTelegramAudioUpload(params: {
       return true
     }
 
-    // 7. Clean Khmer orthography/glossary, format clean paragraphs, and deliver IMMEDIATELY
+    // 7. Clean Khmer orthography/glossary, optionally translate if requested via caption, and deliver
     const formattedText = formatCleanParagraphs(cleanKhmerText(text, khmerPrefs.replacements))
     const wordCount = countTranscriptWords(formattedText)
     const durationSeconds = params.durationSeconds || extractedDuration || Math.max(1, Math.round(rawBuffer.length / 16000))
     const actualKeyIndex = typeof keyIndex === 'number' ? keyIndex : preferredKeyIndex
     const ext = fileName.split('.').pop()?.toLowerCase() || 'audio'
     const docName = `${fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
+
+    let translatedText: string | null = null
+    if (captionDirectives.translateTo) {
+      const translateBudgetMs = Math.max(10_000, Math.min(28_000, TELEGRAM_JOB_BUDGET_MS - (Date.now() - jobStartedAt)))
+      translatedText = await translateTranscriptWithGemini(formattedText, captionDirectives.translateTo, {
+        preferredKeyIndex: actualKeyIndex,
+        timeoutMs: translateBudgetMs,
+        replacements: khmerPrefs.replacements
+      }).catch(() => null)
+    }
+
     const totalLatencyMs = Date.now() - jobStartedAt
 
     const saveToDb = async () => {
@@ -2191,6 +2677,29 @@ export async function handleTelegramAudioUpload(params: {
       clearLoading(),
       saveToDb()
     ])
+
+    if (translatedText && translatedText.trim()) {
+      const formattedTranslation = formatCleanParagraphs(translatedText)
+      const transDocName = `${fileName.replace(/\.[^/.]+$/, '')}_${captionDirectives.translateTo!.toLowerCase()}.txt`
+      const escapedTrans = escapeHtml(formattedTranslation)
+      if (escapedTrans.length <= 3940) {
+        await sendTelegramResponse(
+          params.chatId,
+          `🌐 <b>${captionDirectives.translateTo} Translation:</b>\n<blockquote>${escapedTrans}</blockquote>`,
+          undefined,
+          false,
+          params.replyToMessageId
+        )
+      } else {
+        await sendTelegramDocument(
+          params.chatId,
+          transDocName,
+          formattedTranslation,
+          `🌐 <b>${captionDirectives.translateTo} Translation</b>`,
+          params.replyToMessageId
+        )
+      }
+    }
 
     if (delivered && params.batchJobId !== undefined) {
       await markTelegramBatchJobCompleted(params.chatId, params.batchJobId)
@@ -2260,8 +2769,8 @@ export async function handleTelegramYouTubeLink(params: {
   await sendTelegramChatAction(params.chatId, 'typing')
 
   const jobStartedAt = Date.now()
-  const khmerPrefsPromise = getKhmerPreferences(
-    resolveKhmerPrefsScope({ telegramChatId: params.chatId, isAdmin: isChatIdAdmin(params.chatId) })
+  const khmerPrefsPromise = resolveTelegramUserKhmerScope(params.chatId, params.sender).then((scope) =>
+    getKhmerPreferences(scope)
   )
   try {
     const khmerPrefs = await khmerPrefsPromise

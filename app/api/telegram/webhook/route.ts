@@ -8,6 +8,12 @@ import {
   handleTelegramTranscribeHelp,
   handleTelegramModeCommand,
   handleTelegramGlossaryCommand,
+  handleTelegramLinkCommand,
+  handleTelegramUnlinkCommand,
+  handleTelegramHistoryCommand,
+  handleTelegramHistoryItemAction,
+  handleTelegramSearchCommand,
+  handleTelegramMyUsageCommand,
   handleTelegramStatsCommand,
   handleTelegramHealthCommand,
   handleTelegramKeysCommand,
@@ -205,7 +211,8 @@ export async function POST(req: Request) {
   // Handle Callback Query (Inline Button Click)
   if (isCallback && update.callback_query) {
     const callback = update.callback_query
-    const rawAction = (callback.data || '').trim().toLowerCase()
+    const rawData = (callback.data || '').trim()
+    const rawAction = rawData.toLowerCase()
 
     // Immediately answer callback query to clear loading spinner on user device
     await answerTelegramCallback(callback.id)
@@ -213,17 +220,47 @@ export async function POST(req: Request) {
     if (rawAction.startsWith('khmer:')) {
       const cbMsgId = callback.message?.message_id
       if (rawAction === 'khmer:mode') {
-        await handleTelegramModeCommand(incomingChatId, '', cbMsgId)
+        await handleTelegramModeCommand(incomingChatId, '', cbMsgId, sender)
       } else if (rawAction === 'khmer:mode:accurate') {
-        await handleTelegramModeCommand(incomingChatId, 'accurate', cbMsgId)
+        await handleTelegramModeCommand(incomingChatId, 'accurate', cbMsgId, sender)
       } else if (rawAction === 'khmer:mode:fast') {
-        await handleTelegramModeCommand(incomingChatId, 'fast', cbMsgId)
+        await handleTelegramModeCommand(incomingChatId, 'fast', cbMsgId, sender)
       } else if (rawAction === 'khmer:verify:toggle') {
-        await handleTelegramModeCommand(incomingChatId, 'verify', cbMsgId)
+        await handleTelegramModeCommand(incomingChatId, 'verify', cbMsgId, sender)
       } else if (rawAction === 'khmer:clarity:toggle') {
-        await handleTelegramModeCommand(incomingChatId, 'clarity', cbMsgId)
+        await handleTelegramModeCommand(incomingChatId, 'clarity', cbMsgId, sender)
       } else if (rawAction === 'khmer:glossary') {
-        await handleTelegramGlossaryCommand(incomingChatId)
+        await handleTelegramGlossaryCommand(incomingChatId, '', sender)
+      }
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
+
+    if (rawAction.startsWith('hist:')) {
+      const cbMsgId = callback.message?.message_id
+      if (rawAction.startsWith('hist:page:')) {
+        const page = Number.parseInt(rawData.slice('hist:page:'.length), 10) || 0
+        await handleTelegramHistoryCommand(incomingChatId, sender, page, cbMsgId)
+      } else if (rawAction.startsWith('hist:view:')) {
+        const id = rawData.slice('hist:view:'.length).trim()
+        if (id) await handleTelegramHistoryItemAction(incomingChatId, sender, id, 'view')
+      } else if (rawAction.startsWith('hist:doc:')) {
+        const id = rawData.slice('hist:doc:'.length).trim()
+        if (id) await handleTelegramHistoryItemAction(incomingChatId, sender, id, 'doc')
+      }
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
+
+    if (rawAction.startsWith('user:')) {
+      if (rawAction === 'user:link') {
+        await handleTelegramLinkCommand(incomingChatId, sender, false)
+      } else if (rawAction === 'user:link:relink') {
+        await handleTelegramLinkCommand(incomingChatId, sender, true)
+      } else if (rawAction === 'user:unlink') {
+        await handleTelegramUnlinkCommand(incomingChatId, sender)
+      } else if (rawAction === 'user:history') {
+        await handleTelegramHistoryCommand(incomingChatId, sender, 0)
+      } else if (rawAction === 'user:usage') {
+        await handleTelegramMyUsageCommand(incomingChatId, sender)
       }
       return NextResponse.json({ ok: true, action: rawAction })
     }
@@ -293,6 +330,7 @@ export async function POST(req: Request) {
           mimeType: msg.voice!.mime_type || 'audio/ogg',
           fileSize: msg.voice!.file_size,
           durationSeconds: msg.voice!.duration,
+          caption: msg.caption,
           sender,
           replyToMessageId: msg.message_id,
           updateId: update.update_id,
@@ -324,6 +362,7 @@ export async function POST(req: Request) {
           mimeType: msg.audio!.mime_type || 'audio/mpeg',
           fileSize: msg.audio!.file_size,
           durationSeconds: msg.audio!.duration,
+          caption: msg.caption,
           sender,
           replyToMessageId: msg.message_id,
           updateId: update.update_id,
@@ -355,6 +394,7 @@ export async function POST(req: Request) {
           mimeType: msg.video!.mime_type || 'video/mp4',
           fileSize: msg.video!.file_size,
           durationSeconds: msg.video!.duration,
+          caption: msg.caption,
           sender,
           replyToMessageId: msg.message_id,
           updateId: update.update_id,
@@ -386,6 +426,7 @@ export async function POST(req: Request) {
           mimeType: 'video/mp4',
           fileSize: msg.video_note!.file_size,
           durationSeconds: msg.video_note!.duration,
+          caption: msg.caption,
           sender,
           replyToMessageId: msg.message_id,
           updateId: update.update_id,
@@ -424,6 +465,7 @@ export async function POST(req: Request) {
             fileName: doc.file_name || `media-${Date.now()}.mp3`,
             mimeType: doc.mime_type || 'audio/mpeg',
             fileSize: doc.file_size,
+            caption: msg.caption,
             sender,
             replyToMessageId: msg.message_id,
             updateId: update.update_id,
@@ -486,15 +528,38 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, type: 'youtube_url' })
   }
 
-  // Match normalized commands (preserve raw arguments after command for /mode and /glossary)
+  // Match normalized commands (preserve raw arguments after command for /mode, /glossary, /search)
   const firstToken = text.split(/\s+/)[0] || ''
   const cleanCmd = firstToken.toLowerCase().replace(/^\//, '').split('@')[0].trim()
   const cmdArgs = text.slice(firstToken.length).trim()
 
   if (cleanCmd === 'mode' || cleanCmd === 'accuracy') {
-    await handleTelegramModeCommand(incomingChatId, cmdArgs)
+    await handleTelegramModeCommand(incomingChatId, cmdArgs, undefined, sender)
   } else if (cleanCmd === 'glossary' || cleanCmd === 'vocab' || cleanCmd === 'dict') {
-    await handleTelegramGlossaryCommand(incomingChatId, cmdArgs)
+    await handleTelegramGlossaryCommand(incomingChatId, cmdArgs, sender)
+  } else if (
+    cleanCmd === 'link' ||
+    cleanCmd === 'connect' ||
+    text.includes('Link Web Account')
+  ) {
+    await handleTelegramLinkCommand(incomingChatId, sender, false)
+  } else if (cleanCmd === 'unlink' || cleanCmd === 'disconnect') {
+    await handleTelegramUnlinkCommand(incomingChatId, sender)
+  } else if (
+    cleanCmd === 'history' ||
+    cleanCmd === 'recent' ||
+    text.includes('My History')
+  ) {
+    await handleTelegramHistoryCommand(incomingChatId, sender, 0)
+  } else if (cleanCmd === 'search' || cleanCmd === 'find') {
+    await handleTelegramSearchCommand(incomingChatId, sender, cmdArgs)
+  } else if (
+    cleanCmd === 'myusage' ||
+    cleanCmd === 'quota' ||
+    cleanCmd === 'usage' ||
+    text.includes('My Usage')
+  ) {
+    await handleTelegramMyUsageCommand(incomingChatId, sender)
   } else if (
     text.includes('Audio Transcribe') ||
     cleanCmd === 'transcribe' ||

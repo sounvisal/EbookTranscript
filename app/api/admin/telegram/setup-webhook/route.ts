@@ -116,29 +116,54 @@ export async function POST(req: Request) {
       body: JSON.stringify({ menu_button: { type: 'commands' } })
     }).catch(() => {})
 
-    // Sync bot commands with /start at the top
+    // Sync role-scoped bot commands: clean user menu for everyone, full admin ops menu for admin chat
+    const userCommands = [
+      { command: 'start', description: '🚀 Open bot menu & quick buttons' },
+      { command: 'transcribe', description: '🎙️ Audio, Voice & Caption Commands guide' },
+      { command: 'history', description: '📜 View your last 5 transcripts' },
+      { command: 'search', description: '🔎 Search your transcripts by keyword' },
+      { command: 'myusage', description: '📊 Check daily quota & account status' },
+      { command: 'link', description: '🔗 Sync Telegram with your Web Account' },
+      { command: 'mode', description: '🎯 Switch Khmer Accurate vs Fast Mode' },
+      { command: 'glossary', description: '📖 Manage saved Khmer words & auto-fixes' },
+      { command: 'unlink', description: '🔓 Disconnect linked Web Account' },
+      { command: 'help', description: 'ℹ️ Help & Instructions' }
+    ]
+
+    const adminCommands = [
+      ...userCommands,
+      { command: 'ops', description: '🎛️ Admin operations & interactive controls' },
+      { command: 'model', description: '🤖 Switch AI model: 2.5-flash, lite, auto' },
+      { command: 'safe_mode', description: '🛡️ Pause or resume new starts: on/off' },
+      { command: 'reset_quota', description: '🔄 Reset user daily quota: email' },
+      { command: 'queue', description: '📦 View background processing queue' },
+      { command: 'stats', description: '📈 Today Platform Live Stats' },
+      { command: 'health', description: '🩺 System Health Check' },
+      { command: 'keys', description: '🔑 Gemini Key Fleet Latency' },
+      { command: 'users', description: '👥 Active Users & Signups' },
+      { command: 'report', description: '🗓️ Run Daily Digest Report' },
+      { command: 'web', description: '🌐 Open Admin Web Portal' }
+    ]
+
     fetch(`${apiBase}/bot${token}/setMyCommands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        commands: [
-          { command: 'ops', description: 'Admin operations and interactive controls' },
-          { command: 'model', description: 'Switch model: 2.5-flash, 2.5-flash-lite, auto' },
-          { command: 'safe_mode', description: 'Pause or resume new transcription starts: on/off' },
-          { command: 'reset_quota', description: 'Reset today’s usage: user@email.com' },
-          { command: 'queue', description: 'View background processing and queue counts' },
-          { command: 'start', description: '🚀 Open bot menu & control buttons' },
-          { command: 'transcribe', description: '🎙️ Audio & Voice Transcriber' },
-          { command: 'stats', description: '📊 Today Live Stats' },
-          { command: 'health', description: '🩺 System Health Check' },
-          { command: 'keys', description: '🔑 Gemini Key Fleet Latency' },
-          { command: 'users', description: '👥 Active Users & Signups' },
-          { command: 'report', description: '🔄 Run 5:30 PM Daily Report' },
-          { command: 'web', description: '🌐 Open Web Portal' },
-          { command: 'help', description: 'ℹ️ Help & Instructions' }
-        ]
+        scope: { type: 'default' },
+        commands: userCommands
       })
     }).catch(() => {})
+
+    if (chatId && /^\d+$/.test(chatId)) {
+      fetch(`${apiBase}/bot${token}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: { type: 'chat', chat_id: Number(chatId) },
+          commands: adminCommands
+        })
+      }).catch(() => {})
+    }
 
     // Proactively send welcome keyboard to admin so buttons appear immediately on their device
     if (chatId) {

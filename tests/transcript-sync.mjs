@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { buildWordTimeline, splitTranscriptWords } from '../lib/transcriptSync.ts'
 import { checkTranscriptIncompleteness, cleanKhmerText, cleanKhmerUnicode, normalizeTranscriptSegments, parseStructuredTranscriptText, serializeTranscriptForStorage, getPlainTranscriptText } from '../lib/transcript.ts'
+import { parseTelegramCaptionCommands } from '../lib/telegramCaptions.ts'
 
 const text = 'Hello beautiful world.'
 const segment = { start: 0, end: 4, text, words: [
@@ -64,4 +65,20 @@ assert.equal(
   false,
   'continuous Khmer script without inter-word spaces must use Intl.Segmenter word count instead of triggering false cut-off'
 )
-console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, incompleteness, and Khmer orthography checks.')
+// Caption command parsing tests
+const capTranslateOnly = parseTelegramCaptionCommands('translate kh')
+assert.equal(capTranslateOnly.translateTo, 'Khmer')
+assert.equal(capTranslateOnly.languagePreference, undefined, 'translate kh must not force input audio language to Khmer')
+
+const capCombo = parseTelegramCaptionCommands('english fast speakers translate to khmer')
+assert.equal(capCombo.languagePreference, 'english')
+assert.equal(capCombo.accuracyMode, 'fast')
+assert.equal(capCombo.speakerDiarization, true)
+assert.equal(capCombo.translateTo, 'Khmer')
+
+const capKhmerNative = parseTelegramCaptionCommands('ខ្មែរ accurate បកប្រែអង់គ្លេស')
+assert.equal(capKhmerNative.languagePreference, 'khmer')
+assert.equal(capKhmerNative.accuracyMode, 'accurate')
+assert.equal(capKhmerNative.translateTo, 'English')
+
+console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, incompleteness, Khmer orthography, and Telegram caption checks.')
