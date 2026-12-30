@@ -2,11 +2,16 @@ import { prisma } from '@/lib/prisma'
 import type { KhmerReplacementRule } from '@/lib/transcript'
 
 export type AccuracyMode = 'fast' | 'accurate'
+export type PreferredLanguage = 'auto' | 'khmer' | 'english' | 'bilingual'
+export type AutoTranslateTarget = 'none' | 'Khmer' | 'English'
 
 export type KhmerPreferences = {
   accuracyMode: AccuracyMode
   khmerVerifyPass: boolean
   audioClarityFilter: boolean
+  defaultLanguage: PreferredLanguage
+  defaultSpeakerDiarization: boolean
+  defaultTranslateTo: AutoTranslateTarget
   customVocabulary: string[]
   replacements: KhmerReplacementRule[]
   updatedAt: string | null
@@ -16,6 +21,9 @@ export const DEFAULT_KHMER_PREFERENCES: KhmerPreferences = {
   accuracyMode: 'accurate',
   khmerVerifyPass: true,
   audioClarityFilter: true,
+  defaultLanguage: 'auto',
+  defaultSpeakerDiarization: false,
+  defaultTranslateTo: 'none',
   customVocabulary: [],
   replacements: [],
   updatedAt: null
@@ -84,10 +92,19 @@ function parseStoredPreferences(rawToken: string, scope: string): KhmerPreferenc
   const jsonStr = rawToken.startsWith(prefix) ? rawToken.slice(prefix.length) : rawToken
   try {
     const parsed = JSON.parse(jsonStr) as Partial<KhmerPreferences>
+    const validLang = parsed.defaultLanguage === 'khmer' || parsed.defaultLanguage === 'english' || parsed.defaultLanguage === 'bilingual'
+      ? parsed.defaultLanguage
+      : 'auto'
+    const validTranslate = parsed.defaultTranslateTo === 'Khmer' || parsed.defaultTranslateTo === 'English'
+      ? parsed.defaultTranslateTo
+      : 'none'
     return {
       accuracyMode: parsed.accuracyMode === 'fast' ? 'fast' : 'accurate',
       khmerVerifyPass: typeof parsed.khmerVerifyPass === 'boolean' ? parsed.khmerVerifyPass : true,
       audioClarityFilter: typeof parsed.audioClarityFilter === 'boolean' ? parsed.audioClarityFilter : true,
+      defaultLanguage: validLang,
+      defaultSpeakerDiarization: typeof parsed.defaultSpeakerDiarization === 'boolean' ? parsed.defaultSpeakerDiarization : false,
+      defaultTranslateTo: validTranslate,
       customVocabulary: sanitizeKhmerVocabulary(parsed.customVocabulary),
       replacements: sanitizeKhmerReplacements(parsed.replacements),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null
@@ -133,6 +150,17 @@ export async function saveKhmerPreferences(
       : current.accuracyMode,
     khmerVerifyPass: typeof patch.khmerVerifyPass === 'boolean' ? patch.khmerVerifyPass : current.khmerVerifyPass,
     audioClarityFilter: typeof patch.audioClarityFilter === 'boolean' ? patch.audioClarityFilter : current.audioClarityFilter,
+    defaultLanguage:
+      patch.defaultLanguage === 'auto' || patch.defaultLanguage === 'khmer' || patch.defaultLanguage === 'english' || patch.defaultLanguage === 'bilingual'
+        ? patch.defaultLanguage
+        : current.defaultLanguage,
+    defaultSpeakerDiarization: typeof patch.defaultSpeakerDiarization === 'boolean'
+      ? patch.defaultSpeakerDiarization
+      : current.defaultSpeakerDiarization,
+    defaultTranslateTo:
+      patch.defaultTranslateTo === 'none' || patch.defaultTranslateTo === 'Khmer' || patch.defaultTranslateTo === 'English'
+        ? patch.defaultTranslateTo
+        : current.defaultTranslateTo,
     customVocabulary: patch.customVocabulary !== undefined
       ? sanitizeKhmerVocabulary(patch.customVocabulary)
       : current.customVocabulary,

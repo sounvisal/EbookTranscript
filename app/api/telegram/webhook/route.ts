@@ -8,6 +8,11 @@ import {
   handleTelegramTranscribeHelp,
   handleTelegramModeCommand,
   handleTelegramGlossaryCommand,
+  handleTelegramGlossaryRemoveMenu,
+  handleTelegramGlossaryRemoveByIndex,
+  handleTelegramPromptStart,
+  clearTelegramPendingPrompt,
+  consumeTelegramPendingPrompt,
   handleTelegramLinkCommand,
   handleTelegramUnlinkCommand,
   handleTelegramHistoryCommand,
@@ -217,6 +222,12 @@ export async function POST(req: Request) {
     // Immediately answer callback query to clear loading spinner on user device
     await answerTelegramCallback(callback.id)
 
+    if (rawAction === 'prompt:cancel') {
+      await clearTelegramPendingPrompt(incomingChatId)
+      await sendTelegramResponse(incomingChatId, '✅ Cancelled. Tap any button below anytime.', undefined, true)
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
+
     if (rawAction.startsWith('khmer:')) {
       const cbMsgId = callback.message?.message_id
       if (rawAction === 'khmer:mode') {
@@ -229,8 +240,28 @@ export async function POST(req: Request) {
         await handleTelegramModeCommand(incomingChatId, 'verify', cbMsgId, sender)
       } else if (rawAction === 'khmer:clarity:toggle') {
         await handleTelegramModeCommand(incomingChatId, 'clarity', cbMsgId, sender)
+      } else if (rawAction === 'khmer:lang:cycle') {
+        await handleTelegramModeCommand(incomingChatId, 'lang', cbMsgId, sender)
+      } else if (rawAction === 'khmer:speakers:toggle') {
+        await handleTelegramModeCommand(incomingChatId, 'speakers', cbMsgId, sender)
+      } else if (rawAction === 'khmer:translate:cycle') {
+        await handleTelegramModeCommand(incomingChatId, 'translate', cbMsgId, sender)
       } else if (rawAction === 'khmer:glossary') {
-        await handleTelegramGlossaryCommand(incomingChatId, '', sender)
+        await handleTelegramGlossaryCommand(incomingChatId, '', sender, cbMsgId)
+      } else if (rawAction === 'khmer:glossary:add') {
+        await handleTelegramPromptStart(incomingChatId, 'glossary_add')
+      } else if (rawAction === 'khmer:glossary:fix') {
+        await handleTelegramPromptStart(incomingChatId, 'glossary_fix')
+      } else if (rawAction === 'khmer:glossary:rm_menu') {
+        await handleTelegramGlossaryRemoveMenu(incomingChatId, sender, cbMsgId)
+      } else if (rawAction.startsWith('khmer:glossary:rm_v:')) {
+        const idx = Number.parseInt(rawData.slice('khmer:glossary:rm_v:'.length), 10)
+        if (Number.isFinite(idx)) await handleTelegramGlossaryRemoveByIndex(incomingChatId, 'v', idx, sender, cbMsgId)
+      } else if (rawAction.startsWith('khmer:glossary:rm_r:')) {
+        const idx = Number.parseInt(rawData.slice('khmer:glossary:rm_r:'.length), 10)
+        if (Number.isFinite(idx)) await handleTelegramGlossaryRemoveByIndex(incomingChatId, 'r', idx, sender, cbMsgId)
+      } else if (rawAction === 'khmer:glossary:clear') {
+        await handleTelegramGlossaryCommand(incomingChatId, 'clear', sender, cbMsgId)
       }
       return NextResponse.json({ ok: true, action: rawAction })
     }
@@ -528,37 +559,57 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, type: 'youtube_url' })
   }
 
-  // Match normalized commands (preserve raw arguments after command for /mode, /glossary, /search)
+  // Match normalized commands & bottom reply keyboard buttons
   const firstToken = text.split(/\s+/)[0] || ''
   const cleanCmd = firstToken.toLowerCase().replace(/^\//, '').split('@')[0].trim()
   const cmdArgs = text.slice(firstToken.length).trim()
 
-  if (cleanCmd === 'mode' || cleanCmd === 'accuracy') {
-    await handleTelegramModeCommand(incomingChatId, cmdArgs, undefined, sender)
-  } else if (cleanCmd === 'glossary' || cleanCmd === 'vocab' || cleanCmd === 'dict') {
-    await handleTelegramGlossaryCommand(incomingChatId, cmdArgs, sender)
+  if (
+    cleanCmd === 'mode' ||
+    cleanCmd === 'accuracy' ||
+    text.includes('Mode & Settings')
+  ) {
+    await clearTelegramPendingPrompt(incomingChatId)
+    await handleTelegramModeCommand(incomingChatId, text.includes('Mode & Settings') ? '' : cmdArgs, undefined, sender)
+  } else if (
+    cleanCmd === 'glossary' ||
+    cleanCmd === 'vocab' ||
+    cleanCmd === 'dict' ||
+    text.includes('Khmer Glossary')
+  ) {
+    await clearTelegramPendingPrompt(incomingChatId)
+    await handleTelegramGlossaryCommand(incomingChatId, text.includes('Khmer Glossary') ? '' : cmdArgs, sender)
   } else if (
     cleanCmd === 'link' ||
     cleanCmd === 'connect' ||
     text.includes('Link Web Account')
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramLinkCommand(incomingChatId, sender, false)
   } else if (cleanCmd === 'unlink' || cleanCmd === 'disconnect') {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramUnlinkCommand(incomingChatId, sender)
   } else if (
     cleanCmd === 'history' ||
     cleanCmd === 'recent' ||
     text.includes('My History')
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramHistoryCommand(incomingChatId, sender, 0)
-  } else if (cleanCmd === 'search' || cleanCmd === 'find') {
-    await handleTelegramSearchCommand(incomingChatId, sender, cmdArgs)
+  } else if (
+    cleanCmd === 'search' ||
+    cleanCmd === 'find' ||
+    text === '🔎 Search'
+  ) {
+    await clearTelegramPendingPrompt(incomingChatId)
+    await handleTelegramSearchCommand(incomingChatId, sender, text === '🔎 Search' ? '' : cmdArgs)
   } else if (
     cleanCmd === 'myusage' ||
     cleanCmd === 'quota' ||
     cleanCmd === 'usage' ||
     text.includes('My Usage')
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramMyUsageCommand(incomingChatId, sender)
   } else if (
     text.includes('Audio Transcribe') ||
@@ -566,25 +617,29 @@ export async function POST(req: Request) {
     cleanCmd === 'audio' ||
     cleanCmd === 'voice'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramTranscribeHelp(incomingChatId)
   } else if (
     text.includes('Live Stats') ||
     cleanCmd === 'stats' ||
     cleanCmd === 'status'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
       await handleTelegramStatsCommand(incomingChatId)
     } else {
       await sendTelegramResponse(
         incomingChatId,
-        '🔒 <b>Admin Feature Restricted:</b> Platform statistics are reserved for administrators. You have full access to transcribe any voice note or audio file directly in this chat!'
+        '🔒 <b>Admin Feature Restricted:</b> Platform statistics are reserved for administrators. Tap <b>📊 My Usage</b> to check your personal quota!'
       )
     }
   } else if (
     text.includes('System Health') ||
+    text === '🩺 Health' ||
     cleanCmd === 'health' ||
     cleanCmd === 'ping'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
       await handleTelegramHealthCommand(incomingChatId)
     } else {
@@ -595,10 +650,12 @@ export async function POST(req: Request) {
     }
   } else if (
     text.includes('Key Fleet') ||
+    text === '🔑 Keys' ||
     cleanCmd === 'keys' ||
     cleanCmd === 'fleet' ||
     cleanCmd === 'gemini'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
       await handleTelegramKeysCommand(incomingChatId)
     } else {
@@ -609,10 +666,12 @@ export async function POST(req: Request) {
     }
   } else if (
     text.includes('Active Users') ||
+    text === '👥 Users' ||
     cleanCmd === 'users' ||
     cleanCmd === 'user' ||
     cleanCmd === 'accounts'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
       await handleTelegramUsersCommand(incomingChatId)
     } else {
@@ -623,10 +682,12 @@ export async function POST(req: Request) {
     }
   } else if (
     text.includes('Run Daily Report') ||
+    text === '🔄 Daily Report' ||
     cleanCmd === 'report' ||
     cleanCmd === 'digest' ||
     cleanCmd === 'daily'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
       const loading = await sendTelegramMessage(incomingChatId, '⏳ <i>Generating and dispatching 6:10 PM Daily Digest report...</i>', undefined, false)
       const result = await sendTelegramDailyReport(undefined, true)
@@ -650,10 +711,24 @@ export async function POST(req: Request) {
     cleanCmd === 'dashboard' ||
     cleanCmd === 'app'
   ) {
+    await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramWebCommand(incomingChatId)
   } else {
-    // /start, /help or unrecognized command -> send welcome card with 7-button reply keyboard
-    await handleTelegramWelcome(incomingChatId)
+    // Check if user is replying to an active button prompt (Search / Add Word / Add Auto-Fix)
+    const pendingAction = text && !text.startsWith('/')
+      ? await consumeTelegramPendingPrompt(incomingChatId)
+      : null
+
+    if (pendingAction === 'search') {
+      await handleTelegramSearchCommand(incomingChatId, sender, text)
+    } else if (pendingAction === 'glossary_add') {
+      await handleTelegramGlossaryCommand(incomingChatId, `add ${text}`, sender)
+    } else if (pendingAction === 'glossary_fix') {
+      await handleTelegramGlossaryCommand(incomingChatId, `fix ${text}`, sender)
+    } else {
+      // /start, /help or unrecognized text -> send welcome card with full bottom button keyboard
+      await handleTelegramWelcome(incomingChatId)
+    }
   }
 
   return NextResponse.json({ ok: true })
