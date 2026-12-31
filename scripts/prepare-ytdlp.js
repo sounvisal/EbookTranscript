@@ -19,6 +19,21 @@ function sha256File(filePath) {
   })
 }
 
+function isStandaloneLinuxElf(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r')
+    try {
+      const magic = Buffer.alloc(4)
+      const bytesRead = fs.readSync(fd, magic, 0, 4, 0)
+      return bytesRead === 4 && magic[0] === 0x7f && magic[1] === 0x45 && magic[2] === 0x4c && magic[3] === 0x46
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
 async function prepare() {
   const isWin = process.platform === 'win32'
   const binaryName = isWin ? 'yt-dlp.exe' : 'yt-dlp'
@@ -28,13 +43,16 @@ async function prepare() {
   const targetBinary = path.join(binDir, binaryName)
 
   if (fs.existsSync(targetBinary)) {
-    console.log(`[prepare-ytdlp] Binary already exists at ${targetBinary}`)
-    if (!isWin) {
-      try {
-        fs.chmodSync(targetBinary, 0o755)
-      } catch {}
+    if (isWin || isStandaloneLinuxElf(targetBinary)) {
+      console.log(`[prepare-ytdlp] Standalone binary already exists at ${targetBinary}`)
+      if (!isWin) {
+        try {
+          fs.chmodSync(targetBinary, 0o755)
+        } catch {}
+      }
+      return
     }
-    return
+    console.log(`[prepare-ytdlp] Existing Linux ${targetBinary} is a Python script (not ELF); replacing with standalone yt-dlp_linux...`)
   }
 
   const tempBinary = `${targetBinary}.${process.pid}.${Date.now()}.tmp`

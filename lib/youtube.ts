@@ -3,7 +3,7 @@ import { isIP } from 'node:net'
 import youtubedl from 'youtube-dl-exec'
 import ytdl from '@distube/ytdl-core'
 import fs from 'node:fs/promises'
-import { existsSync, chmodSync, copyFileSync, createReadStream, createWriteStream, renameSync, rmSync } from 'node:fs'
+import { existsSync, chmodSync, copyFileSync, createReadStream, createWriteStream, openSync, readSync, closeSync, renameSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { Readable } from 'node:stream'
@@ -113,10 +113,26 @@ async function fetchSafeYouTubeUrl(
   throw new Error('Too many redirects while fetching remote media.')
 }
 
+function isStandaloneLinuxElf(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, 'r')
+    try {
+      const magic = Buffer.alloc(4)
+      const bytesRead = readSync(fd, magic, 0, 4, 0)
+      return bytesRead === 4 && magic[0] === 0x7f && magic[1] === 0x45 && magic[2] === 0x4c && magic[3] === 0x46
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
 /**
  * Resolves the yt-dlp binary across local, bundled, and serverless environments.
- * On Linux/Vercel (AWS Lambda), copies to /tmp/yt-dlp and chmods to ensure executable permissions,
- * or downloads the standalone Linux binary directly if missing.
+ * On Linux/Vercel (AWS Lambda), verifies the binary is a standalone ELF executable
+ * (not youtube-dl-exec's Python zipapp, since Vercel Lambda has no python3),
+ * copies it to /tmp/yt-dlp with +x, or downloads the pinned SHA-256-verified yt-dlp_linux binary.
  */
 export async function ensureBinaryPath(): Promise<string> {
   const isWin = process.platform === 'win32'
@@ -129,12 +145,16 @@ export async function ensureBinaryPath(): Promise<string> {
     : path.join('/tmp', binaryName)
 
   if (existsSync(targetPath)) {
-    if (!isWin) {
-      try {
-        chmodSync(targetPath, 0o755)
-      } catch {}
+    if (isWin || isStandaloneLinuxElf(targetPath)) {
+      if (!isWin) {
+        try {
+          chmodSync(targetPath, 0o755)
+        } catch {}
+      }
+      return targetPath
     }
-    return targetPath
+    console.warn('[YouTube Extractor] Removing non-ELF /tmp/yt-dlp script and fetching standalone binary...')
+    try { rmSync(targetPath, { force: true }) } catch {}
   }
 
   const candidatePaths = [
@@ -150,6 +170,10 @@ export async function ensureBinaryPath(): Promise<string> {
   for (const cand of candidatePaths) {
     if (existsSync(cand)) {
       if (isWin) return cand
+      if (!isStandaloneLinuxElf(cand)) {
+        console.warn(`[YouTube Extractor] Skipping non-ELF candidate binary ${cand} (requires python3).`)
+        continue
+      }
       try {
         copyFileSync(cand, targetPath)
         chmodSync(targetPath, 0o755)

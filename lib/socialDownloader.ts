@@ -60,6 +60,67 @@ export const TELEGRAM_MAX_VIDEO_BYTES = 45 * 1024 * 1024 // 45 MB (safely below 
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const FACEBOOK_CRAWLER_UA = 'facebookexternalhit/1.1'
+
+function decodeHtmlEntities(input: string): string {
+  if (!input) return ''
+  return input
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+}
+
+function unescapeJsonUrl(raw: string): string {
+  return raw
+    .replace(/\\u0025/gi, '%')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u002F/gi, '/')
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/g, '&')
+}
+
+function cleanFacebookTitleAndAuthor(rawTitle: string): { title: string; author?: string } {
+  let text = decodeHtmlEntities(rawTitle)
+    .replace(/\s*\|\s*Facebook.*$/i, '')
+    .trim()
+
+  // Strip Facebook Reel engagement prefix like "528K views · 22K reactions | Actual Title | Creator"
+  text = text.replace(/^\s*[\d.,]+[KMB]?\s+views\s*[·•]\s*[\d.,]+[KMB]?\s+reactions\s*\|\s*/i, '').trim()
+
+  const parts = text.split(/\s*\|\s*/).map((p) => p.trim()).filter(Boolean)
+  if (parts.length >= 2) {
+    const possibleAuthor = parts[parts.length - 1]
+    const cleanTitle = parts.slice(0, -1).join(' | ').trim()
+    if (cleanTitle && possibleAuthor.length <= 60) {
+      return { title: cleanTitle.slice(0, 160), author: possibleAuthor }
+    }
+  }
+  return { title: (text || 'Facebook Video').slice(0, 160) }
+}
+
+function extractCookieHeader(headers: Headers): string {
+  const anyHeaders = headers as Headers & { getSetCookie?: () => string[] }
+  const rawList =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : headers.get('set-cookie')
+        ? [headers.get('set-cookie') as string]
+        : []
+  return rawList
+    .map((entry) => entry.split(';')[0]?.trim())
+    .filter(Boolean)
+    .join('; ')
+}
 
 function runCommandWithOutput(
   bin: string,
@@ -67,7 +128,14 @@ function runCommandWithOutput(
   timeoutMs: number
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { windowsHide: true })
+    const child = spawn(bin, args, {
+      windowsHide: true,
+      env: {
+        ...process.env,
+        HOME: tmpdir(),
+        XDG_CACHE_HOME: tmpdir()
+      }
+    })
     let stdout = ''
     let stderr = ''
     let settled = false
@@ -113,7 +181,8 @@ async function fetchAllowlistedUrl(
   extraHeaders: Record<string, string> = {}
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = initialUrl
-  for (let hop = 0; hop <= 6; hop += 1) {
+  const defaultUa = platform === 'facebook' ? FACEBOOK_CRAWLER_UA : BROWSER_USER_AGENT
+  for (let hop = 0; hop <= 8; hop += 1) {
     const allowed =
       kind === 'page'
         ? detectSocialPlatform(currentUrl) === platform
@@ -123,7 +192,7 @@ async function fetchAllowlistedUrl(
     }
     const res = await fetch(currentUrl, {
       headers: {
-        'User-Agent': BROWSER_USER_AGENT,
+        'User-Agent': defaultUa,
         'Accept-Language': 'en-US,en;q=0.9',
         ...extraHeaders
       },
@@ -132,7 +201,7 @@ async function fetchAllowlistedUrl(
     })
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
-      if (!loc || hop === 6) {
+      if (!loc || hop === 8) {
         throw new Error(`Too many redirects while loading ${platform} video.`)
       }
       currentUrl = new URL(loc, currentUrl).toString()
@@ -143,60 +212,111 @@ async function fetchAllowlistedUrl(
   throw new Error(`Unable to resolve ${platform} link.`)
 }
 
-function unescapeJsonUrl(raw: string): string {
-  return raw
-    .replace(/\\u0025/gi, '%')
-    .replace(/\\u0026/gi, '&')
-    .replace(/\\u002F/gi, '/')
-    .replace(/\\\//g, '/')
-    .replace(/&amp;/g, '&')
-}
-
-async function fallbackExtractHtml(
-  url: string,
-  platform: SocialPlatform
-): Promise<{
+type DirectHtmlExtraction = {
   title: string
   author?: string
   thumbnail?: string
   durationSeconds?: number
   hdUrl?: string
   sdUrl?: string
+  hdCandidates?: string[]
+  sdCandidates?: string[]
+  finalPageUrl?: string
   cookies?: string
-} | null> {
+}
+
+function parseFacebookHtml(html: string): DirectHtmlExtraction | null {
+  const hdRaw =
+    html.match(/"browser_native_hd_url"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"playable_url_quality_hd"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"hd_src_no_ratelimit"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"hd_src"\s*:\s*"([^"]+)"/)?.[1]
+  const sdRaw =
+    html.match(/"browser_native_sd_url"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"playable_url"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"sd_src_no_ratelimit"\s*:\s*"([^"]+)"/)?.[1] ||
+    html.match(/"sd_src"\s*:\s*"([^"]+)"/)?.[1]
+
+  const hdUrl = hdRaw ? unescapeJsonUrl(hdRaw) : undefined
+  const sdUrl = sdRaw ? unescapeJsonUrl(sdRaw) : undefined
+  const safeHd = hdUrl && isAllowedMediaCdnUrl(hdUrl, 'facebook') ? hdUrl : undefined
+  const safeSd = sdUrl && isAllowedMediaCdnUrl(sdUrl, 'facebook') ? sdUrl : undefined
+  if (!safeHd && !safeSd) return null
+
+  const ogTitleRaw =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+    html.match(/<title>([^<]+)<\/title>/i)?.[1] ||
+    'Facebook Video'
+  const { title, author } = cleanFacebookTitleAndAuthor(ogTitleRaw)
+
+  const ogImageRaw = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]
+  const thumbnail = ogImageRaw ? decodeHtmlEntities(unescapeJsonUrl(ogImageRaw)) : undefined
+
+  const durMsMatch = html.match(/"playable_duration_in_ms"\s*:\s*(\d+)/)?.[1]
+  const durationSeconds = durMsMatch ? Math.max(1, Math.round(Number(durMsMatch) / 1000)) : undefined
+
+  return {
+    title,
+    author,
+    thumbnail,
+    durationSeconds,
+    hdUrl: safeHd,
+    sdUrl: safeSd
+  }
+}
+
+async function extractDirectHtml(
+  url: string,
+  platform: SocialPlatform
+): Promise<DirectHtmlExtraction | null> {
   try {
-    const { response } = await fetchAllowlistedUrl(url, platform, 'page', 18_000, {
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+    if (platform === 'facebook') {
+      const fbHeaders = {
+        'User-Agent': FACEBOOK_CRAWLER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Mode': 'navigate'
+      }
+
+      const { response, finalUrl } = await fetchAllowlistedUrl(url, 'facebook', 'page', 18_000, fbHeaders)
+      if (response.ok) {
+        const html = await response.text()
+        const parsed = parseFacebookHtml(html)
+        if (parsed) return parsed
+      }
+
+      // Secondary attempt: rewrite reel/video numeric ID to canonical watch URL
+      const idMatch = (finalUrl || url).match(/\/(?:reel|videos)\/(\d{6,})|[?&]v=(\d{6,})/i)
+      const videoId = idMatch?.[1] || idMatch?.[2]
+      if (videoId) {
+        const watchUrl = `https://www.facebook.com/watch/?v=${videoId}`
+        const retry = await fetchAllowlistedUrl(watchUrl, 'facebook', 'page', 18_000, fbHeaders)
+        if (retry.response.ok) {
+          const retryHtml = await retry.response.text()
+          const parsedRetry = parseFacebookHtml(retryHtml)
+          if (parsedRetry) return parsedRetry
+        }
+      }
+      return null
+    }
+
+    // TikTok direct public page extraction
+    const { response, finalUrl } = await fetchAllowlistedUrl(url, 'tiktok', 'page', 18_000, {
+      'User-Agent': BROWSER_USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Mode': 'navigate'
     })
     if (!response.ok) return null
     const html = await response.text()
-    const setCookie = response.headers.get('set-cookie') || ''
+    const cookies = extractCookieHeader(response.headers)
 
-    const ogTitle =
+    const ogTitleRaw =
       html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
       html.match(/<title>([^<]+)<\/title>/i)?.[1] ||
-      `${platform === 'tiktok' ? 'TikTok' : 'Facebook'} Video`
-    const ogImage = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]
+      'TikTok Video'
+    const ogImageRaw = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1]
 
-    if (platform === 'facebook') {
-      const hdRaw =
-        html.match(/"browser_native_hd_url"\s*:\s*"([^"]+)"/)?.[1] ||
-        html.match(/"playable_url_quality_hd"\s*:\s*"([^"]+)"/)?.[1]
-      const sdRaw =
-        html.match(/"browser_native_sd_url"\s*:\s*"([^"]+)"/)?.[1] ||
-        html.match(/"playable_url"\s*:\s*"([^"]+)"/)?.[1]
-      const hdUrl = hdRaw ? unescapeJsonUrl(hdRaw) : undefined
-      const sdUrl = sdRaw ? unescapeJsonUrl(sdRaw) : undefined
-      if (!hdUrl && !sdUrl) return null
-      return {
-        title: ogTitle.replace(/\s*\|\s*Facebook.*$/i, '').trim() || 'Facebook Video',
-        thumbnail: ogImage ? unescapeJsonUrl(ogImage) : undefined,
-        hdUrl: hdUrl && isAllowedMediaCdnUrl(hdUrl, 'facebook') ? hdUrl : undefined,
-        sdUrl: sdUrl && isAllowedMediaCdnUrl(sdUrl, 'facebook') ? sdUrl : undefined
-      }
-    }
-
-    // TikTok public rehydration JSON
     const rehydrationMatch = html.match(
       /<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i
     )
@@ -205,23 +325,41 @@ async function fallbackExtractHtml(
         const parsed = JSON.parse(rehydrationMatch[1])
         const detail = parsed?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct
         if (detail?.video) {
-          const playUrl = detail.video.downloadAddr || detail.video.playAddr
-          const cleanPlay = typeof playUrl === 'string' ? unescapeJsonUrl(playUrl) : undefined
-          if (cleanPlay && isAllowedMediaCdnUrl(cleanPlay, 'tiktok')) {
+          const bitrateUrls: string[] = Array.isArray(detail.video.bitrateInfo)
+            ? detail.video.bitrateInfo.flatMap((b: any) =>
+                Array.isArray(b?.PlayAddr?.UrlList) ? b.PlayAddr.UrlList : []
+              )
+            : []
+          const seen = new Set<string>()
+          const candidates = [detail.video.playAddr, ...bitrateUrls, detail.video.downloadAddr]
+            .filter((u): u is string => typeof u === 'string' && u.length > 0)
+            .map((u) => unescapeJsonUrl(u))
+            .filter((u) => {
+              if (seen.has(u) || !isAllowedMediaCdnUrl(u, 'tiktok')) return false
+              seen.add(u)
+              return true
+            })
+
+          if (candidates.length > 0) {
             return {
-              title: String(detail.desc || ogTitle || 'TikTok Video').trim(),
+              title: decodeHtmlEntities(String(detail.desc || ogTitleRaw || 'TikTok Video')).trim().slice(0, 160),
               author: detail.author?.uniqueId ? `@${detail.author.uniqueId}` : detail.author?.nickname,
-              thumbnail: detail.video.cover || ogImage,
-              durationSeconds: typeof detail.video.duration === 'number' ? detail.video.duration : undefined,
-              hdUrl: cleanPlay,
-              cookies: setCookie
+              thumbnail: detail.video.cover || (ogImageRaw ? decodeHtmlEntities(unescapeJsonUrl(ogImageRaw)) : undefined),
+              durationSeconds: typeof detail.video.duration === 'number' ? Math.round(detail.video.duration) : undefined,
+              hdUrl: candidates[0],
+              sdUrl: candidates[candidates.length - 1],
+              hdCandidates: candidates,
+              sdCandidates: [...candidates].reverse(),
+              finalPageUrl: finalUrl,
+              cookies
             }
           }
         }
       } catch {}
     }
     return null
-  } catch {
+  } catch (err) {
+    console.warn(`[SocialDownloader] Direct HTML extract failed for ${platform}:`, err instanceof Error ? err.message : err)
     return null
   }
 }
@@ -247,18 +385,64 @@ function simplifyYtDlpError(stderr: string, platform: SocialPlatform): string {
   return `Unable to fetch this ${label} video. Make sure the link is public and valid.`
 }
 
+function buildInfoFromDirectHtml(url: string, platform: SocialPlatform, htmlInfo: DirectHtmlExtraction): SocialVideoInfo {
+  const formats: SocialFormatOption[] = [
+    {
+      id: 'mp4-hd',
+      label: platform === 'tiktok' ? 'MP4 Video (HD · No Watermark)' : 'MP4 Video (HD)',
+      quality: 'hd',
+      ext: 'mp4',
+      resolution: 'HD'
+    }
+  ]
+  if (htmlInfo.sdUrl) {
+    formats.push({
+      id: 'mp4-sd',
+      label: 'MP4 Video (Compact SD · Faster)',
+      quality: 'sd',
+      ext: 'mp4',
+      resolution: 'SD'
+    })
+  }
+  formats.push({
+    id: 'mp3',
+    label: 'Audio Only (MP3 · 128 kbps)',
+    quality: 'audio',
+    ext: 'mp3'
+  })
+
+  return {
+    platform,
+    sourceUrl: url,
+    title: htmlInfo.title,
+    author: htmlInfo.author,
+    thumbnail: htmlInfo.thumbnail,
+    durationSeconds: htmlInfo.durationSeconds,
+    formats
+  }
+}
+
 export async function inspectSocialVideo(rawUrl: string): Promise<SocialVideoInfo> {
   const { url, platform } = normalizeSocialUrl(rawUrl)
-  const ytDlpBin = await ensureBinaryPath()
 
+  // Fast path for Facebook: direct crawler HTML extraction works in <1s on Vercel without spawning yt-dlp
+  if (platform === 'facebook') {
+    const directFb = await extractDirectHtml(url, 'facebook')
+    if (directFb) {
+      return buildInfoFromDirectHtml(url, 'facebook', directFb)
+    }
+  }
+
+  const ytDlpBin = await ensureBinaryPath()
   try {
+    // Do NOT override --user-agent so yt-dlp uses its native per-site extractor headers
     const args = [
       '--dump-single-json',
       '--no-playlist',
       '--no-warnings',
+      '--no-cache-dir',
       '--skip-download',
       '--socket-timeout', '15',
-      '--user-agent', BROWSER_USER_AGENT,
       url
     ]
     const res = await runCommandWithOutput(ytDlpBin, args, 28_000)
@@ -273,6 +457,9 @@ export async function inspectSocialVideo(rawUrl: string): Promise<SocialVideoInf
         .filter((f: any) => (Number(f.height) || 0) >= Math.min(720, maxHeight))
         .map((f: any) => Number(f.filesize || f.filesize_approx || 0))
         .find((s: number) => s > 0)
+
+      const rawTitle = String(info.title || info.fulltitle || `${platform === 'tiktok' ? 'TikTok' : 'Facebook'} Video`).trim()
+      const cleanedFb = platform === 'facebook' ? cleanFacebookTitleAndAuthor(rawTitle) : { title: rawTitle.slice(0, 160) }
 
       const formats: SocialFormatOption[] = [
         {
@@ -301,119 +488,106 @@ export async function inspectSocialVideo(rawUrl: string): Promise<SocialVideoInf
       return {
         platform,
         sourceUrl: url,
-        title: String(info.title || info.fulltitle || `${platform === 'tiktok' ? 'TikTok' : 'Facebook'} Video`).trim().slice(0, 160),
-        author: info.uploader_id
-          ? (String(info.uploader_id).startsWith('@') ? String(info.uploader_id) : `@${info.uploader_id}`)
-          : (info.uploader || info.channel || undefined),
+        title: cleanedFb.title,
+        author:
+          info.uploader ||
+          cleanedFb.author ||
+          (info.uploader_id
+            ? (String(info.uploader_id).startsWith('@') ? String(info.uploader_id) : `@${info.uploader_id}`)
+            : info.channel || undefined),
         thumbnail: typeof info.thumbnail === 'string' ? info.thumbnail : undefined,
         durationSeconds: typeof info.duration === 'number' && Number.isFinite(info.duration) ? Math.round(info.duration) : undefined,
         formats
       }
     }
 
-    // Fallback to lightweight HTML extractor for public TikTok/Facebook links
-    const htmlInfo = await fallbackExtractHtml(url, platform)
+    console.error(`[SocialDownloader] yt-dlp inspect failed (code=${res.code}) for ${platform}:`, res.stderr.slice(0, 500))
+    const htmlInfo = await extractDirectHtml(url, platform)
     if (htmlInfo) {
-      const formats: SocialFormatOption[] = [
-        {
-          id: 'mp4-hd',
-          label: platform === 'tiktok' ? 'MP4 Video (No Watermark)' : 'MP4 Video (HD)',
-          quality: 'hd',
-          ext: 'mp4',
-          resolution: 'HD'
-        },
-        {
-          id: 'mp3',
-          label: 'Audio Only (MP3 · 128 kbps)',
-          quality: 'audio',
-          ext: 'mp3'
-        }
-      ]
-      return {
-        platform,
-        sourceUrl: url,
-        title: htmlInfo.title,
-        author: htmlInfo.author,
-        thumbnail: htmlInfo.thumbnail,
-        durationSeconds: htmlInfo.durationSeconds,
-        formats
-      }
+      return buildInfoFromDirectHtml(url, platform, htmlInfo)
     }
 
     throw new Error(simplifyYtDlpError(res.stderr, platform))
   } catch (err) {
-    const htmlInfo = await fallbackExtractHtml(url, platform)
+    console.error(`[SocialDownloader] inspectSocialVideo exception for ${platform}:`, err instanceof Error ? err.message : err)
+    const htmlInfo = await extractDirectHtml(url, platform)
     if (htmlInfo) {
-      return {
-        platform,
-        sourceUrl: url,
-        title: htmlInfo.title,
-        author: htmlInfo.author,
-        thumbnail: htmlInfo.thumbnail,
-        durationSeconds: htmlInfo.durationSeconds,
-        formats: [
-          {
-            id: 'mp4-hd',
-            label: platform === 'tiktok' ? 'MP4 Video (HD)' : 'MP4 Video (HD)',
-            quality: 'hd',
-            ext: 'mp4',
-            resolution: 'HD'
-          },
-          {
-            id: 'mp3',
-            label: 'Audio Only (MP3 · 128 kbps)',
-            quality: 'audio',
-            ext: 'mp3'
-          }
-        ]
-      }
+      return buildInfoFromDirectHtml(url, platform, htmlInfo)
     }
     throw err instanceof Error ? err : new Error(`Unable to inspect ${platform} link.`)
   }
 }
 
 async function downloadBufferFromCdn(
-  mediaUrl: string,
+  mediaUrls: string | string[],
   platform: SocialPlatform,
   maxBytes: number,
-  cookies?: string
+  cookies?: string,
+  referer?: string
 ): Promise<Buffer> {
-  const extraHeaders: Record<string, string> = {
-    Referer: platform === 'tiktok' ? 'https://www.tiktok.com/' : 'https://www.facebook.com/'
-  }
-  if (cookies) extraHeaders.Cookie = cookies
+  const candidates = (Array.isArray(mediaUrls) ? mediaUrls : [mediaUrls]).filter(Boolean)
+  let lastError: Error | null = null
 
-  const { response } = await fetchAllowlistedUrl(mediaUrl, platform, 'media', 60_000, extraHeaders)
-  if (!response.ok) {
-    throw new Error(`CDN media download failed (HTTP ${response.status}).`)
-  }
-  const declaredLen = Number(response.headers.get('content-length') || 0)
-  if (declaredLen > maxBytes) {
-    throw new Error(`Video is ${(declaredLen / 1024 / 1024).toFixed(1)} MB, which exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
-  }
-  if (!response.body) {
-    const buf = Buffer.from(await response.arrayBuffer())
-    if (buf.byteLength > maxBytes) {
-      throw new Error(`Video exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
+  for (const mediaUrl of candidates.slice(0, 6)) {
+    const extraHeaders: Record<string, string> = {
+      'User-Agent': platform === 'facebook' ? FACEBOOK_CRAWLER_UA : BROWSER_USER_AGENT,
+      Referer: referer || (platform === 'tiktok' ? 'https://www.tiktok.com/' : 'https://www.facebook.com/')
     }
-    return buf
+    if (platform === 'tiktok') {
+      extraHeaders.Origin = 'https://www.tiktok.com'
+      extraHeaders.Accept = '*/*'
+      extraHeaders.Range = 'bytes=0-'
+      extraHeaders['Sec-Fetch-Dest'] = 'video'
+      extraHeaders['Sec-Fetch-Mode'] = 'no-cors'
+      extraHeaders['Sec-Fetch-Site'] = 'same-site'
+    }
+    if (cookies) extraHeaders.Cookie = cookies
+
+    try {
+      const { response } = await fetchAllowlistedUrl(mediaUrl, platform, 'media', 60_000, extraHeaders)
+      if (!response.ok) {
+        lastError = new Error(`CDN media download failed (HTTP ${response.status}).`)
+        continue
+      }
+      const declaredLen = Number(response.headers.get('content-length') || 0)
+      if (declaredLen > maxBytes) {
+        throw new Error(`Video is ${(declaredLen / 1024 / 1024).toFixed(1)} MB, which exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
+      }
+      if (!response.body) {
+        const buf = Buffer.from(await response.arrayBuffer())
+        if (buf.byteLength > maxBytes) {
+          throw new Error(`Video exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
+        }
+        if (buf.byteLength > 0) return buf
+        lastError = new Error('CDN returned empty media body.')
+        continue
+      }
+
+      const reader = response.body.getReader()
+      const chunks: Buffer[] = []
+      let total = 0
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const chunk = Buffer.from(value)
+        total += chunk.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`Video exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
+        }
+        chunks.push(chunk)
+      }
+      const fullBuf = Buffer.concat(chunks)
+      if (fullBuf.byteLength > 0) return fullBuf
+      lastError = new Error('CDN returned empty media stream.')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/exceeds the .* MB limit/i.test(msg)) throw err
+      lastError = err instanceof Error ? err : new Error(msg)
+    }
   }
 
-  const reader = response.body.getReader()
-  const chunks: Buffer[] = []
-  let total = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    const chunk = Buffer.from(value)
-    total += chunk.byteLength
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {})
-      throw new Error(`Video exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`)
-    }
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks)
+  throw lastError || new Error(`CDN media download failed for ${platform}.`)
 }
 
 export async function downloadSocialMedia(
@@ -429,6 +603,55 @@ export async function downloadSocialMedia(
   const format = options.format
   const quality = options.quality || 'hd'
   const maxBytes = options.maxBytes ?? (format === 'mp3' ? WEB_MAX_AUDIO_BYTES : WEB_MAX_VIDEO_BYTES)
+
+  // Fast direct path for Facebook (progressive MP4 with muxed audio; uses SD for MP3/transcribe for 4x speed)
+  if (platform === 'facebook') {
+    const directFb = await extractDirectHtml(url, 'facebook')
+    const targetUrl =
+      format === 'mp3' || quality === 'sd'
+        ? (directFb?.sdUrl || directFb?.hdUrl)
+        : (directFb?.hdUrl || directFb?.sdUrl)
+    if (directFb && targetUrl) {
+      try {
+        const directMaxBytes = format === 'mp3' ? Math.max(maxBytes, WEB_MAX_VIDEO_BYTES) : maxBytes
+        const rawBuf = await downloadBufferFromCdn(targetUrl, 'facebook', directMaxBytes, directFb.cookies)
+        if (rawBuf.byteLength > 0) {
+          if (format === 'mp3') {
+            const extracted = await extractSpeechAudio({
+              buffer: rawBuf,
+              mimeType: 'video/mp4',
+              displayName: sanitizeDownloadFileName(directFb.title, 'mp3', 'facebook'),
+              enhanceSpeechClarity: Boolean(options.enhanceSpeechClarity)
+            })
+            return {
+              buffer: extracted.buffer,
+              mimeType: extracted.mimeType,
+              fileName: sanitizeDownloadFileName(directFb.title, 'mp3', 'facebook'),
+              title: directFb.title,
+              platform: 'facebook',
+              durationSeconds: extracted.durationSeconds || directFb.durationSeconds
+            }
+          }
+          return {
+            buffer: rawBuf,
+            mimeType: 'video/mp4',
+            fileName: sanitizeDownloadFileName(directFb.title, 'mp4', 'facebook'),
+            title: directFb.title,
+            platform: 'facebook',
+            durationSeconds: directFb.durationSeconds
+          }
+        }
+      } catch (directErr) {
+        const msg = directErr instanceof Error ? directErr.message : String(directErr)
+        // Propagate size limit error immediately rather than retrying larger streams
+        if (/exceeds the .* MB limit/i.test(msg)) {
+          throw directErr
+        }
+        console.warn('[SocialDownloader] Facebook direct CDN download failed, falling back to yt-dlp:', msg)
+      }
+    }
+  }
+
   const ytDlpBin = await ensureBinaryPath()
   const hasFfmpeg = typeof ffmpegPath === 'string' && existsSync(ffmpegPath)
 
@@ -439,19 +662,23 @@ export async function downloadSocialMedia(
 
     const formatSelector =
       format === 'mp3'
-        ? 'bestaudio/best[ext=mp4]/best'
+        ? platform === 'tiktok'
+          // On TikTok, bestaudio may be only the background music track without creator voiceover; extract from video stream instead
+          ? 'best[ext=mp4]/bestaudio/best'
+          : 'bestaudio/sd/best[ext=mp4]/best'
         : quality === 'sd'
-          ? 'best[height<=480][ext=mp4]/worst[ext=mp4]/best[ext=mp4]/best'
+          ? 'sd/best[height<=480][ext=mp4]/worst[ext=mp4]/best[ext=mp4]/best'
           : hasFfmpeg
-            ? 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-            : 'best[ext=mp4]/best'
+            ? 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/hd/best[ext=mp4]/best'
+            : 'hd/best[ext=mp4]/best'
 
+    // Do NOT override --user-agent so yt-dlp uses its native per-site extractor headers
     const args = [
       '--no-playlist',
       '--no-warnings',
+      '--no-cache-dir',
       '--socket-timeout', '20',
       '--max-filesize', `${maxMb}M`,
-      '--user-agent', BROWSER_USER_AGENT,
       '--print-json',
       '-f', formatSelector,
       ...(format === 'mp4' && hasFfmpeg ? ['--merge-output-format', 'mp4', '--ffmpeg-location', ffmpegPath as string] : []),
@@ -467,7 +694,6 @@ export async function downloadSocialMedia(
     try {
       const res = await runCommandWithOutput(ytDlpBin, args, 75_000)
       if (res.code === 0) {
-        // Parse printed metadata JSON if available
         const lastJsonLine = res.stdout
           .trim()
           .split(/\r?\n/)
@@ -476,7 +702,10 @@ export async function downloadSocialMedia(
         if (lastJsonLine) {
           try {
             const meta = JSON.parse(lastJsonLine)
-            if (meta.title || meta.fulltitle) title = String(meta.title || meta.fulltitle).trim()
+            if (meta.title || meta.fulltitle) {
+              const rawT = String(meta.title || meta.fulltitle).trim()
+              title = platform === 'facebook' ? cleanFacebookTitleAndAuthor(rawT).title : rawT.slice(0, 160)
+            }
             if (typeof meta.duration === 'number' && Number.isFinite(meta.duration)) {
               durationSeconds = Math.round(meta.duration)
             }
@@ -500,13 +729,16 @@ export async function downloadSocialMedia(
           }
         }
       } else {
-        // Try HTML fallback before throwing yt-dlp error
-        const htmlInfo = await fallbackExtractHtml(url, platform)
-        const targetMediaUrl = quality === 'sd' ? (htmlInfo?.sdUrl || htmlInfo?.hdUrl) : (htmlInfo?.hdUrl || htmlInfo?.sdUrl)
-        if (htmlInfo && targetMediaUrl) {
+        console.error(`[SocialDownloader] yt-dlp download failed (code=${res.code}) for ${platform}:`, res.stderr.slice(0, 500))
+        const htmlInfo = await extractDirectHtml(url, platform)
+        const targetCandidates =
+          format === 'mp3' || quality === 'sd'
+            ? (htmlInfo?.sdCandidates?.length ? htmlInfo.sdCandidates : [htmlInfo?.sdUrl, htmlInfo?.hdUrl].filter(Boolean) as string[])
+            : (htmlInfo?.hdCandidates?.length ? htmlInfo.hdCandidates : [htmlInfo?.hdUrl, htmlInfo?.sdUrl].filter(Boolean) as string[])
+        if (htmlInfo && targetCandidates.length > 0) {
           title = htmlInfo.title
           durationSeconds = htmlInfo.durationSeconds
-          rawBuffer = await downloadBufferFromCdn(targetMediaUrl, platform, maxBytes, htmlInfo.cookies)
+          rawBuffer = await downloadBufferFromCdn(targetCandidates, platform, maxBytes, htmlInfo.cookies, htmlInfo.finalPageUrl)
           rawMime = 'video/mp4'
         } else {
           throw new Error(simplifyYtDlpError(res.stderr, platform))
@@ -514,12 +746,15 @@ export async function downloadSocialMedia(
       }
     } catch (dlErr) {
       if (rawBuffer === null) {
-        const htmlInfo = await fallbackExtractHtml(url, platform)
-        const targetMediaUrl = quality === 'sd' ? (htmlInfo?.sdUrl || htmlInfo?.hdUrl) : (htmlInfo?.hdUrl || htmlInfo?.sdUrl)
-        if (htmlInfo && targetMediaUrl) {
+        const htmlInfo = await extractDirectHtml(url, platform)
+        const targetCandidates =
+          format === 'mp3' || quality === 'sd'
+            ? (htmlInfo?.sdCandidates?.length ? htmlInfo.sdCandidates : [htmlInfo?.sdUrl, htmlInfo?.hdUrl].filter(Boolean) as string[])
+            : (htmlInfo?.hdCandidates?.length ? htmlInfo.hdCandidates : [htmlInfo?.hdUrl, htmlInfo?.sdUrl].filter(Boolean) as string[])
+        if (htmlInfo && targetCandidates.length > 0) {
           title = htmlInfo.title
           durationSeconds = htmlInfo.durationSeconds
-          rawBuffer = await downloadBufferFromCdn(targetMediaUrl, platform, maxBytes, htmlInfo.cookies)
+          rawBuffer = await downloadBufferFromCdn(targetCandidates, platform, maxBytes, htmlInfo.cookies, htmlInfo.finalPageUrl)
           rawMime = 'video/mp4'
         } else {
           throw dlErr
