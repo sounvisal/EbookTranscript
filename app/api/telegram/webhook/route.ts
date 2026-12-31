@@ -296,7 +296,10 @@ export async function POST(req: Request) {
         return NextResponse.json({ ok: true, action: 'announce_denied' })
       }
       const cbMsgId = callback.message?.message_id
-      if (rawAction === 'announce:template') {
+      if (rawAction === 'announce:start') {
+        await clearTelegramPendingPrompt(incomingChatId)
+        await handleTelegramAnnounceStart(incomingChatId)
+      } else if (rawAction === 'announce:template') {
         await clearTelegramPendingPrompt(incomingChatId)
         await handleTelegramAnnouncePreview(incomingChatId, DEFAULT_LATEST_UPDATE_ANNOUNCEMENT)
       } else if (rawAction === 'announce:edit') {

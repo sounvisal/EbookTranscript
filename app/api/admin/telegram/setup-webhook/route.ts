@@ -132,6 +132,7 @@ export async function POST(req: Request) {
 
     const adminCommands = [
       ...userCommands,
+      { command: 'announce', description: '📢 Broadcast announcement to all bot users' },
       { command: 'ops', description: '🎛️ Admin operations & interactive controls' },
       { command: 'model', description: '🤖 Switch AI model: 2.5-flash, lite, auto' },
       { command: 'safe_mode', description: '🛡️ Pause or resume new starts: on/off' },

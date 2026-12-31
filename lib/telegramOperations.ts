@@ -19,7 +19,8 @@ const getCambodiaTimeStr = () => {
 const mainMenu = [
   [{ text: '🤖 Switch Model', callback_data: 'ops:model' }, { text: '📦 Live Queue', callback_data: 'ops:queue' }],
   [{ text: '🛡️ Safe Mode', callback_data: 'ops:safe_mode' }, { text: '🔄 Reset Quota', callback_data: 'ops:reset_quota' }],
-  [{ text: '📊 Live Stats', callback_data: 'stats' }, { text: '🩺 System Health', callback_data: 'health' }]
+  [{ text: '📊 Live Stats', callback_data: 'stats' }, { text: '🩺 System Health', callback_data: 'health' }],
+  [{ text: '📢 Announce to All Users', callback_data: 'announce:start' }]
 ]
 
 export async function handleTelegramOperations(input: {
