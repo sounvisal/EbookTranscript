@@ -5,10 +5,17 @@
  * - Automated 5:30 PM Daily Usage & Performance Digest
  */
 
+import { randomBytes } from 'node:crypto'
 import { prisma } from './prisma'
 import { getOperationsSettings } from './operations'
 import { transcribeAudioBufferWithGemini, translateTranscriptWithGemini } from './gemini'
 import { extractYouTubeMedia, extractYouTubeTranscript } from './youtube'
+import {
+  downloadSocialMedia,
+  TELEGRAM_MAX_VIDEO_BYTES,
+  type DownloadedSocialMedia,
+  type SocialPlatform
+} from './socialDownloader'
 import { getConfiguredKeys } from './geminiConfig'
 import { cleanKhmerText, countTranscriptWords, getPlainTranscriptText, normalizeKhmerSpacing } from './transcript'
 import { extractSpeechAudio } from './audio'
@@ -1167,9 +1174,11 @@ export async function sendTelegramResponse(
 
 export async function handleTelegramTranscribeHelp(chatId: string | number): Promise<boolean> {
   const message = [
-    `🎙️ <b>Signal AI Speech-to-Text Transcriber</b>`,
+    `🎙️ <b>Signal AI Speech-to-Text &amp; Video Toolkit</b>`,
     '',
-    `Send any voice note, audio file, video, or YouTube link directly into this chat for clean verbatim Khmer / English text.`,
+    `Send any voice note, audio file, video, or paste a <b>YouTube, TikTok, or Facebook link</b> directly into this chat:`,
+    `• 🎬 <b>TikTok &amp; Facebook links:</b> 1-tap buttons to download <b>MP4 Video</b>, <b>MP3 Audio</b>, or <b>AI Transcript</b>`,
+    `• 🎙️ <b>Voice / Audio / Video files:</b> Instant verbatim Khmer &amp; English transcription`,
     '',
     `<b>Tap the buttons below — no commands needed:</b>`,
     `• <b>🎯 Mode &amp; Settings:</b> Switch Khmer Accurate / Fast, Speakers, Language &amp; Auto-Translate`,
@@ -1959,7 +1968,7 @@ export async function handleTelegramWelcome(chatId: string | number): Promise<bo
       `You have full remote control over the Signal platform directly from this chat.`,
       `<b>Tap any button below to manage the system:</b>`,
       '',
-      `• 🎙️ <b>Audio Transcribe:</b> Send voice, audio, or YouTube link for instant transcription`,
+      `• 🎙️ <b>Audio Transcribe:</b> Send voice, audio, video, or YouTube / TikTok / Facebook link`,
       `• 📊 <b>Live Stats:</b> Today's duration, requests & error rate`,
       `• 🩺 <b>System Health:</b> Real-time Database, Gemini & Edge ping`,
       `• 🔑 <b>Key Fleet:</b> Gemini API key latency & quota status`,
@@ -1984,11 +1993,11 @@ export async function handleTelegramWelcome(chatId: string | number): Promise<bo
     '',
     `Transcribe speech to text verbatim in Khmer and English directly in this chat.`,
     '',
-    `⚡ <b>How to Transcribe:</b>`,
-    `1. <b>Voice Note:</b> Hold down the Telegram mic button to speak.`,
-    `2. <b>Audio / Video:</b> Tap 📎 and send MP3, M4A, WAV, OGG, or MP4.`,
+    `⚡ <b>How to Use:</b>`,
+    `1. <b>Voice Note / Audio / Video:</b> Record a voice note or send MP3, M4A, WAV, OGG, or MP4.`,
+    `2. <b>TikTok &amp; Facebook Links:</b> Paste any public link to download <b>MP4 Video</b>, <b>MP3 Audio</b>, or <b>Transcribe</b> in 1 tap.`,
     `3. <b>Caption Commands:</b> Add <code>khmer</code>, <code>english</code>, <code>fast</code>, <code>speakers</code>, <code>translate kh</code>, or <code>translate en</code> as a caption.`,
-    `4. <b>Account &amp; History:</b> Use <code>/link</code> to sync with Web History, <code>/history</code>, <code>/search keyword</code>, or <code>/myusage</code>.`,
+    `4. <b>Account &amp; History:</b> Tap the buttons below for History, Search, Glossary, Settings &amp; Web Sync.`,
     '',
     `Tap the buttons below to begin ⬇️`
   ].join('\n')
@@ -2307,10 +2316,16 @@ export async function handleTelegramWebCommand(chatId: string | number): Promise
     chatId,
     message,
     isAdmin
-      ? [[{ text: '🚀 Open Admin Dashboard', url: targetUrl }]]
+      ? [
+          [{ text: '🚀 Open Admin Dashboard', url: targetUrl }],
+          [{ text: '🎬 Video Downloader', url: `${siteUrl}/download` }]
+        ]
       : [
           [{ text: '🎙️ Open Web Transcriber', url: `${siteUrl}/transcribe` }],
-          [{ text: '📜 Open Web History', url: `${siteUrl}/history` }]
+          [
+            { text: '🎬 Video Downloader', url: `${siteUrl}/download` },
+            { text: '📜 Web History', url: `${siteUrl}/history` }
+          ]
         ],
     true
   )
@@ -2318,7 +2333,7 @@ export async function handleTelegramWebCommand(chatId: string | number): Promise
 
 export async function sendTelegramChatAction(
   chatId: string | number,
-  action: 'typing' | 'upload_document' | 'record_voice' | 'upload_voice' = 'typing'
+  action: 'typing' | 'upload_document' | 'record_voice' | 'upload_voice' | 'upload_video' = 'typing'
 ): Promise<boolean> {
   const { token } = getBotCredentials()
   if (!token) return false
@@ -2433,6 +2448,97 @@ export async function sendTelegramDocument(
     return res.ok
   } catch (err) {
     console.error('[Telegram] sendDocument failed:', err)
+    return false
+  }
+}
+
+export async function sendTelegramVideo(
+  chatId: string | number,
+  fileName: string,
+  buffer: Buffer,
+  caption?: string,
+  replyToMessageId?: number,
+  durationSeconds?: number
+): Promise<boolean> {
+  const { token } = getBotCredentials()
+  if (!token) return false
+
+  const formData = new FormData()
+  formData.append('chat_id', String(chatId))
+  formData.append('supports_streaming', 'true')
+  if (caption) {
+    formData.append('caption', caption.slice(0, 1000))
+    formData.append('parse_mode', 'HTML')
+  }
+  if (durationSeconds && durationSeconds > 0) {
+    formData.append('duration', String(Math.round(durationSeconds)))
+  }
+  if (replyToMessageId) {
+    formData.append('reply_to_message_id', String(replyToMessageId))
+    formData.append('allow_sending_without_reply', 'true')
+  }
+  formData.append('video', new Blob([new Uint8Array(buffer)], { type: 'video/mp4' }), fileName)
+
+  try {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendVideo`, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(90_000)
+    })
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '')
+      console.error('[Telegram] sendVideo rejected:', res.status, errBody.slice(0, 300))
+    }
+    return res.ok
+  } catch (err) {
+    console.error('[Telegram] sendVideo failed:', err)
+    return false
+  }
+}
+
+export async function sendTelegramAudio(
+  chatId: string | number,
+  fileName: string,
+  buffer: Buffer,
+  title?: string,
+  caption?: string,
+  replyToMessageId?: number,
+  durationSeconds?: number
+): Promise<boolean> {
+  const { token } = getBotCredentials()
+  if (!token) return false
+
+  const formData = new FormData()
+  formData.append('chat_id', String(chatId))
+  if (title) {
+    formData.append('title', title.slice(0, 120))
+  }
+  if (caption) {
+    formData.append('caption', caption.slice(0, 1000))
+    formData.append('parse_mode', 'HTML')
+  }
+  if (durationSeconds && durationSeconds > 0) {
+    formData.append('duration', String(Math.round(durationSeconds)))
+  }
+  if (replyToMessageId) {
+    formData.append('reply_to_message_id', String(replyToMessageId))
+    formData.append('allow_sending_without_reply', 'true')
+  }
+  formData.append('audio', new Blob([new Uint8Array(buffer)], { type: 'audio/mpeg' }), fileName)
+
+  try {
+    const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendAudio`, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(90_000)
+    })
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '')
+      console.error('[Telegram] sendAudio rejected:', res.status, errBody.slice(0, 300))
+    }
+    return res.ok
+  } catch (err) {
+    console.error('[Telegram] sendAudio failed:', err)
     return false
   }
 }
@@ -3100,6 +3206,481 @@ export async function handleTelegramYouTubeLink(params: {
       undefined,
       true,
       params.replyToMessageId
+    )
+    return false
+  }
+}
+
+const TELEGRAM_SOCIAL_LINK_TTL_MS = 30 * 60 * 1000 // 30 minutes
+
+type StoredTelegramSocialLink = {
+  url: string
+  platform: SocialPlatform
+  replyToMessageId?: number
+  rawText?: string
+}
+
+async function storeTelegramSocialLink(
+  chatId: string | number,
+  payload: StoredTelegramSocialLink
+): Promise<string> {
+  const shortId = randomBytes(4).toString('hex')
+  const identifier = `tg_dl:${chatId}`
+  const token = `${identifier}:${shortId}::${JSON.stringify({
+    url: payload.url,
+    platform: payload.platform,
+    replyToMessageId: payload.replyToMessageId,
+    rawText: payload.rawText?.slice(0, 300)
+  })}`
+  const expires = new Date(Date.now() + TELEGRAM_SOCIAL_LINK_TTL_MS)
+  const now = new Date()
+
+  await prisma.$transaction(async (tx) => {
+    await tx.verificationToken.deleteMany({
+      where: { identifier, expires: { lte: now } }
+    })
+    await tx.verificationToken.create({
+      data: { identifier, token, expires }
+    })
+  })
+  return shortId
+}
+
+async function readTelegramSocialLink(
+  chatId: string | number,
+  shortId: string
+): Promise<StoredTelegramSocialLink | null> {
+  if (!/^[a-f0-9]{6,16}$/i.test(shortId)) return null
+  const identifier = `tg_dl:${chatId}`
+  const prefix = `${identifier}:${shortId}::`
+  try {
+    const row = await prisma.verificationToken.findFirst({
+      where: {
+        identifier,
+        token: { startsWith: prefix },
+        expires: { gt: new Date() }
+      }
+    })
+    if (!row) return null
+    const parsed = JSON.parse(row.token.slice(prefix.length)) as Partial<StoredTelegramSocialLink>
+    if (!parsed.url || (parsed.platform !== 'tiktok' && parsed.platform !== 'facebook')) {
+      return null
+    }
+    return {
+      url: parsed.url,
+      platform: parsed.platform,
+      replyToMessageId: typeof parsed.replyToMessageId === 'number' ? parsed.replyToMessageId : undefined,
+      rawText: typeof parsed.rawText === 'string' ? parsed.rawText : undefined
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function handleTelegramSocialLinkDetected(params: {
+  chatId: string | number
+  url: string
+  platform: SocialPlatform
+  replyToMessageId?: number
+  rawText?: string
+}): Promise<boolean> {
+  const shortId = await storeTelegramSocialLink(params.chatId, {
+    url: params.url,
+    platform: params.platform,
+    replyToMessageId: params.replyToMessageId,
+    rawText: params.rawText
+  })
+  const label = params.platform === 'tiktok' ? 'TikTok' : 'Facebook'
+  const icon = params.platform === 'tiktok' ? '🎵' : '📘'
+  const siteUrl = (process.env.NEXTAUTH_URL || 'https://ebook-transcript.vercel.app').replace(/\/$/, '')
+  const webDlUrl = `${siteUrl}/download?url=${encodeURIComponent(params.url)}`
+
+  const message = [
+    `${icon} <b>${label} Video Link Detected</b>`,
+    `Choose an action below:`
+  ].join('\n')
+
+  return sendTelegramResponse(
+    params.chatId,
+    message,
+    [
+      [
+        { text: '🎬 Video (MP4)', callback_data: `dl:mp4:${shortId}` },
+        { text: '🎵 Audio (MP3)', callback_data: `dl:mp3:${shortId}` }
+      ],
+      [{ text: '🎙️ Transcribe Audio', callback_data: `dl:tr:${shortId}` }],
+      [{ text: '🌐 Open in Web Downloader', url: webDlUrl }]
+    ],
+    false,
+    params.replyToMessageId
+  )
+}
+
+export async function handleTelegramSocialLinkAction(params: {
+  chatId: string | number
+  sender?: TelegramSenderInfo
+  shortId: string
+  action: 'mp4' | 'mp3' | 'tr'
+  updateId?: number
+  batchJobId?: string | number
+}): Promise<boolean> {
+  const { token } = getBotCredentials()
+  if (!token) return false
+
+  const stored = await readTelegramSocialLink(params.chatId, params.shortId)
+  if (!stored) {
+    await sendTelegramResponse(
+      params.chatId,
+      `⏱ <b>Link button expired.</b> Please paste your TikTok or Facebook link again.`,
+      undefined,
+      true
+    )
+    return false
+  }
+
+  const label = stored.platform === 'tiktok' ? 'TikTok' : 'Facebook'
+  const siteUrl = (process.env.NEXTAUTH_URL || 'https://ebook-transcript.vercel.app').replace(/\/$/, '')
+  const webDlUrl = `${siteUrl}/download?url=${encodeURIComponent(stored.url)}`
+
+  // Action 1: Download MP4 Video
+  if (params.action === 'mp4') {
+    const loading = await sendTelegramMessage(
+      params.chatId,
+      `⏳ <i>Downloading ${label} video (MP4)...</i>`,
+      undefined,
+      false,
+      stored.replyToMessageId
+    )
+    await sendTelegramChatAction(params.chatId, 'upload_video')
+
+    try {
+      let media: DownloadedSocialMedia
+      try {
+        media = await downloadSocialMedia(stored.url, {
+          format: 'mp4',
+          quality: 'hd',
+          maxBytes: TELEGRAM_MAX_VIDEO_BYTES
+        })
+      } catch (hdErr) {
+        const hdMsg = hdErr instanceof Error ? hdErr.message : String(hdErr)
+        if (/exceeds|max-filesize|limit/i.test(hdMsg)) {
+          // Automatic fallback to compact SD so larger videos still deliver cleanly inside Telegram
+          media = await downloadSocialMedia(stored.url, {
+            format: 'mp4',
+            quality: 'sd',
+            maxBytes: TELEGRAM_MAX_VIDEO_BYTES
+          })
+        } else {
+          throw hdErr
+        }
+      }
+
+      const sizeMb = (media.buffer.byteLength / (1024 * 1024)).toFixed(1)
+      const caption = `🎬 <b>${escapeHtml(media.title.slice(0, 140))}</b>\n<i>${label} · ${sizeMb} MB</i>`
+      const sent = await sendTelegramVideo(
+        params.chatId,
+        media.fileName,
+        media.buffer,
+        caption,
+        stored.replyToMessageId,
+        media.durationSeconds
+      )
+      if (loading.messageId) await deleteTelegramMessage(params.chatId, loading.messageId)
+
+      if (!sent) {
+        await sendTelegramResponse(
+          params.chatId,
+          `⚠️ Telegram rejected the video upload (file may exceed Telegram's 50 MB Bot limit). Try MP3 audio or download up to 95 MB on the Web App:`,
+          [
+            [
+              { text: '🎵 Extract MP3 Instead', callback_data: `dl:mp3:${params.shortId}` },
+              { text: '🎙️ Transcribe Audio', callback_data: `dl:tr:${params.shortId}` }
+            ],
+            [{ text: '🌐 Download on Web', url: webDlUrl }]
+          ],
+          false,
+          stored.replyToMessageId
+        )
+        return false
+      }
+      return true
+    } catch (err) {
+      if (loading.messageId) await deleteTelegramMessage(params.chatId, loading.messageId)
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const isTooLarge = /exceeds|max-filesize|limit/i.test(errMsg)
+      await sendTelegramResponse(
+        params.chatId,
+        isTooLarge
+          ? `⚠️ <b>Video exceeds Telegram's 45 MB limit.</b>\nExtract the lighter MP3 audio, transcribe it directly, or download up to 95 MB on the Web App:`
+          : `❌ <b>${label} Video Download Failed:</b>\n<code>${escapeHtml(errMsg.slice(0, 350))}</code>`,
+        [
+          [
+            { text: '🎵 Extract MP3', callback_data: `dl:mp3:${params.shortId}` },
+            { text: '🎙️ Transcribe Audio', callback_data: `dl:tr:${params.shortId}` }
+          ],
+          [{ text: '🌐 Try Web Downloader', url: webDlUrl }]
+        ],
+        false,
+        stored.replyToMessageId
+      )
+      return false
+    }
+  }
+
+  // Action 2: Extract MP3 Audio
+  if (params.action === 'mp3') {
+    const loading = await sendTelegramMessage(
+      params.chatId,
+      `⏳ <i>Extracting ${label} audio (MP3)...</i>`,
+      undefined,
+      false,
+      stored.replyToMessageId
+    )
+    await sendTelegramChatAction(params.chatId, 'upload_voice')
+
+    try {
+      const media = await downloadSocialMedia(stored.url, {
+        format: 'mp3',
+        maxBytes: TELEGRAM_MAX_VIDEO_BYTES
+      })
+      const sizeMb = (media.buffer.byteLength / (1024 * 1024)).toFixed(1)
+      const caption = `🎵 <b>${escapeHtml(media.title.slice(0, 140))}</b>\n<i>${label} Audio · ${sizeMb} MB</i>`
+      const sent = await sendTelegramAudio(
+        params.chatId,
+        media.fileName,
+        media.buffer,
+        media.title,
+        caption,
+        stored.replyToMessageId,
+        media.durationSeconds
+      )
+      if (loading.messageId) await deleteTelegramMessage(params.chatId, loading.messageId)
+      if (!sent) {
+        await sendTelegramResponse(
+          params.chatId,
+          `⚠️ Unable to upload MP3 to Telegram. You can download it directly on the Web App:`,
+          [[{ text: '🌐 Download on Web', url: webDlUrl }]],
+          false,
+          stored.replyToMessageId
+        )
+        return false
+      }
+      return true
+    } catch (err) {
+      if (loading.messageId) await deleteTelegramMessage(params.chatId, loading.messageId)
+      const errMsg = err instanceof Error ? err.message : String(err)
+      await sendTelegramResponse(
+        params.chatId,
+        `❌ <b>${label} Audio Extraction Failed:</b>\n<code>${escapeHtml(errMsg.slice(0, 350))}</code>`,
+        [[{ text: '🌐 Try Web Downloader', url: webDlUrl }]],
+        false,
+        stored.replyToMessageId
+      )
+      return false
+    }
+  }
+
+  // Action 3: Transcribe directly (1-tap Link -> Khmer/English Transcript)
+  if ((await getOperationsSettings()).safeMode) {
+    await sendTelegramResponse(
+      params.chatId,
+      'New transcriptions are paused by Safe Mode. Please try again later.',
+      undefined,
+      true,
+      stored.replyToMessageId
+    )
+    return false
+  }
+
+  const dbUser = await getOrCreateTelegramUser(params.sender || { id: params.chatId }).catch((err) => {
+    console.error('[Telegram Social Transcribe] Failed to get/create user:', err)
+    return null
+  })
+  if (dbUser) {
+    const quota = await checkUserQuota(dbUser.id, dbUser.email, dbUser.role)
+    if (!quota.allowed) {
+      await sendTelegramResponse(
+        params.chatId,
+        `⚠️ <b>Daily Quota Reached:</b>\n${escapeHtml(quota.error || 'You have reached your daily transcription limit.')}`,
+        undefined,
+        true,
+        stored.replyToMessageId
+      )
+      return false
+    }
+  }
+
+  const loading = await sendTelegramMessage(
+    params.chatId,
+    [
+      `🎙️ <b>Signal AI ${label} Transcriber</b>`,
+      `⏳ <i>Downloading audio &amp; transcribing verbatim in Khmer / English...</i>`
+    ].join('\n'),
+    undefined,
+    false,
+    stored.replyToMessageId
+  )
+  const loadingMsgId = loading.messageId
+  const clearLoading = async () => {
+    if (loadingMsgId) await deleteTelegramMessage(params.chatId, loadingMsgId)
+  }
+  await sendTelegramChatAction(params.chatId, 'typing')
+
+  const jobStartedAt = Date.now()
+  try {
+    const scope = await resolveTelegramUserKhmerScope(params.chatId, params.sender)
+    const khmerPrefs = await getKhmerPreferences(scope)
+    const extraCaptionText = (stored.rawText || '').replace(stored.url, '').trim()
+    const captionCmds = parseTelegramCaptionCommands(extraCaptionText)
+
+    const effectiveAccuracy = captionCmds.accuracyMode ?? khmerPrefs.accuracyMode
+    const effectiveLanguage = captionCmds.languagePreference ?? khmerPrefs.defaultLanguage
+    const effectiveSpeakers = captionCmds.speakerDiarization ?? khmerPrefs.defaultSpeakerDiarization
+    const effectiveTranslateTo =
+      captionCmds.translateTo ?? (khmerPrefs.defaultTranslateTo !== 'none' ? khmerPrefs.defaultTranslateTo : undefined)
+
+    const media = await downloadSocialMedia(stored.url, {
+      format: 'mp3',
+      maxBytes: TELEGRAM_MAX_VIDEO_BYTES,
+      enhanceSpeechClarity: effectiveAccuracy === 'accurate' && khmerPrefs.audioClarityFilter
+    })
+
+    const configuredKeys = getConfiguredKeys()
+    const keySeed = params.updateId ?? stored.replyToMessageId ?? Date.now()
+    const preferredKeyIndex = configuredKeys.length > 0 ? Math.abs(keySeed) % configuredKeys.length : 0
+    const remainingBudgetMs = Math.max(30_000, 180_000 - (Date.now() - jobStartedAt))
+
+    const geminiResult = await transcribeAudioBufferWithGemini(
+      media.buffer,
+      media.mimeType,
+      media.fileName,
+      {
+        preferredKeyIndex,
+        durationSeconds: media.durationSeconds,
+        maxTotalMs: remainingBudgetMs,
+        accuracyMode: effectiveAccuracy,
+        khmerVerifyPass: effectiveAccuracy === 'accurate' && khmerPrefs.khmerVerifyPass,
+        languagePreference: effectiveLanguage,
+        speakerDiarization: effectiveSpeakers,
+        customVocabulary: khmerPrefs.customVocabulary,
+        replacements: khmerPrefs.replacements
+      }
+    )
+
+    const formattedText = formatCleanParagraphs(cleanKhmerText(geminiResult.text || '', khmerPrefs.replacements))
+    if (!formattedText.trim()) {
+      await clearLoading()
+      await sendTelegramResponse(
+        params.chatId,
+        `⚠️ <b>No audible speech detected:</b> This ${label} video appears to have no distinguishable speech.`,
+        undefined,
+        true,
+        stored.replyToMessageId
+      )
+      return true
+    }
+
+    const wordCount = countTranscriptWords(formattedText)
+    const durationSeconds =
+      media.durationSeconds && media.durationSeconds > 0
+        ? media.durationSeconds
+        : Math.max(1, Math.round(wordCount / 2.3))
+
+    const translatedText = effectiveTranslateTo
+      ? await translateTranscriptWithGemini(formattedText, effectiveTranslateTo, {
+          preferredKeyIndex: geminiResult.keyIndex,
+          timeoutMs: 25_000,
+          replacements: khmerPrefs.replacements
+        }).catch(() => null)
+      : null
+
+    const saveToDb = async () => {
+      await prisma.transcript
+        .create({
+          data: {
+            text: formattedText,
+            source: 'telegram-bot',
+            filename: media.fileName,
+            duration: durationSeconds,
+            wordCount,
+            language: geminiResult.language || 'auto',
+            userId: dbUser?.id || null
+          }
+        })
+        .catch((e) => console.error('[Telegram Social DB Sync] Transcript save error:', e))
+
+      await prisma.usageMetric
+        .create({
+          data: {
+            userId: dbUser?.id || null,
+            model: geminiResult.model,
+            keyIndex: geminiResult.keyIndex,
+            inputType: 'url',
+            fileFormat: 'mp3',
+            fileSizeBytes: media.buffer.byteLength,
+            durationSeconds,
+            wordCount,
+            status: 'success',
+            latencyMs: Date.now() - jobStartedAt
+          }
+        })
+        .catch((e) => console.error('[Telegram Social DB Sync] Usage metric save error:', e))
+    }
+
+    const docName = `${media.fileName.replace(/\.[^/.]+$/, '')}_transcript.txt`
+    const [delivered] = await Promise.all([
+      deliverCleanTelegramTranscript({
+        chatId: params.chatId,
+        formattedText,
+        docName,
+        replyToMessageId: stored.replyToMessageId
+      }),
+      clearLoading(),
+      saveToDb()
+    ])
+
+    if (translatedText && translatedText.trim() && effectiveTranslateTo) {
+      const formattedTranslation = formatCleanParagraphs(translatedText)
+      const transDocName = `${media.fileName.replace(/\.[^/.]+$/, '')}_${effectiveTranslateTo.toLowerCase()}.txt`
+      const escapedTrans = escapeHtml(formattedTranslation)
+      if (escapedTrans.length <= 3940) {
+        await sendTelegramResponse(
+          params.chatId,
+          `🌐 <b>${effectiveTranslateTo} Translation:</b>\n<blockquote>${escapedTrans}</blockquote>`,
+          undefined,
+          false,
+          stored.replyToMessageId
+        )
+      } else {
+        await sendTelegramDocument(
+          params.chatId,
+          transDocName,
+          formattedTranslation,
+          `🌐 <b>${effectiveTranslateTo} Translation</b>`,
+          stored.replyToMessageId
+        )
+      }
+    }
+
+    if (delivered && params.batchJobId !== undefined) {
+      await markTelegramBatchJobCompleted(params.chatId, params.batchJobId)
+    }
+
+    return true
+  } catch (err) {
+    await clearLoading().catch(() => {})
+    const errText = err instanceof Error ? err.message : String(err)
+    await sendTelegramResponse(
+      params.chatId,
+      [
+        `❌ <b>${label} Transcription Failed:</b>`,
+        `<code>${escapeHtml(errText.slice(0, 400))}</code>`,
+        '',
+        `💡 <i>You can also try this link on the Web Downloader:</i>`
+      ].join('\n'),
+      [[{ text: '🌐 Open Web Downloader', url: webDlUrl }]],
+      false,
+      stored.replyToMessageId
     )
     return false
   }

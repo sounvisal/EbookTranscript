@@ -118,7 +118,7 @@ async function fetchSafeYouTubeUrl(
  * On Linux/Vercel (AWS Lambda), copies to /tmp/yt-dlp and chmods to ensure executable permissions,
  * or downloads the standalone Linux binary directly if missing.
  */
-async function ensureBinaryPath(): Promise<string> {
+export async function ensureBinaryPath(): Promise<string> {
   const isWin = process.platform === 'win32'
   const binaryName = isWin ? 'yt-dlp.exe' : 'yt-dlp'
   const cwd = process.cwd()

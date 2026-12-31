@@ -103,6 +103,7 @@ export default function NavBar() {
             >
               Transcribe
             </Link>
+            <Link href="/download" className={linkClass('/download')}>Download</Link>
             <Link href="/history" className={linkClass('/history')}>History</Link>
             <Link href="/formats" className={linkClass('/formats')}>Formats</Link>
             {session?.user?.role === 'admin' && (

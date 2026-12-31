@@ -2,6 +2,13 @@ import assert from 'node:assert/strict'
 import { buildWordTimeline, splitTranscriptWords } from '../lib/transcriptSync.ts'
 import { checkTranscriptIncompleteness, cleanKhmerText, cleanKhmerUnicode, normalizeTranscriptSegments, parseStructuredTranscriptText, serializeTranscriptForStorage, getPlainTranscriptText } from '../lib/transcript.ts'
 import { parseTelegramCaptionCommands } from '../lib/telegramCaptions.ts'
+import {
+  buildUtf8ContentDisposition,
+  detectSocialPlatform,
+  extractSocialVideoUrl,
+  isAllowedMediaCdnUrl,
+  sanitizeDownloadFileName
+} from '../lib/socialUrl.ts'
 
 const text = 'Hello beautiful world.'
 const segment = { start: 0, end: 4, text, words: [
@@ -81,4 +88,50 @@ assert.equal(capKhmerNative.languagePreference, 'khmer')
 assert.equal(capKhmerNative.accuracyMode, 'accurate')
 assert.equal(capKhmerNative.translateTo, 'English')
 
-console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, incompleteness, Khmer orthography, and Telegram caption checks.')
+// TikTok & Facebook URL detection + SSRF protection tests
+assert.equal(detectSocialPlatform('https://www.tiktok.com/@creator/video/7400000000000000000'), 'tiktok')
+assert.equal(detectSocialPlatform('https://vt.tiktok.com/ZS2abc123/'), 'tiktok')
+assert.equal(detectSocialPlatform('https://vm.tiktok.com/ZM2xyz789/'), 'tiktok')
+assert.equal(detectSocialPlatform('https://m.tiktok.com/v/7400000000000000000.html'), 'tiktok')
+assert.equal(detectSocialPlatform('https://fb.watch/abc123XYZ/'), 'facebook')
+assert.equal(detectSocialPlatform('https://www.facebook.com/reel/987654321012345'), 'facebook')
+assert.equal(detectSocialPlatform('https://www.facebook.com/share/r/1AbCdEfGh/'), 'facebook')
+assert.equal(detectSocialPlatform('https://m.facebook.com/watch/?v=1234567890'), 'facebook')
+
+// Reject non-supported hosts, lookalike domains, IPs, localhost, and embedded credentials
+for (const blocked of [
+  'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+  'https://evil-tiktok.com/video/1',
+  'https://tiktok.com.evil.example/video/1',
+  'https://facebook.com.attacker.net/reel/1',
+  'http://localhost:3000/tiktok',
+  'http://127.0.0.1/facebook',
+  'http://169.254.169.254/latest/meta-data',
+  'http://[::1]/tiktok',
+  'https://user:pass@www.tiktok.com/@u/video/1',
+  'file:///etc/passwd',
+  'javascript:alert(1)'
+]) {
+  assert.equal(detectSocialPlatform(blocked), null, `must reject unsafe or unsupported URL: ${blocked}`)
+}
+
+const extractedTiktok = extractSocialVideoUrl('Check out this clip! https://vt.tiktok.com/ZS2abc123/. #khmer')
+assert.deepEqual(extractedTiktok, { url: 'https://vt.tiktok.com/ZS2abc123/', platform: 'tiktok' })
+
+const extractedFb = extractSocialVideoUrl('Watch on Facebook: http://fb.watch/u9v8w7/ (amazing)')
+assert.deepEqual(extractedFb, { url: 'https://fb.watch/u9v8w7/', platform: 'facebook' })
+assert.equal(extractSocialVideoUrl('Just a normal message without any link'), null)
+
+assert.equal(isAllowedMediaCdnUrl('https://v16-webapp.tiktokcdn.com/abc/video.mp4', 'tiktok'), true)
+assert.equal(isAllowedMediaCdnUrl('https://video.fpnh5-1.fna.fbcdn.net/v/t42/video.mp4', 'facebook'), true)
+assert.equal(isAllowedMediaCdnUrl('http://v16-webapp.tiktokcdn.com/abc/video.mp4', 'tiktok'), false, 'CDN media must require https')
+assert.equal(isAllowedMediaCdnUrl('https://v16-webapp.tiktokcdn.com/abc/video.mp4', 'facebook'), false, 'do not cross-allow TikTok CDN for Facebook')
+assert.equal(isAllowedMediaCdnUrl('https://127.0.0.1/video.mp4', 'tiktok'), false)
+assert.equal(isAllowedMediaCdnUrl('https://evil.example/video.mp4', 'facebook'), false)
+
+assert.equal(sanitizeDownloadFileName('វីដេអូ: ខ្មែរ/សាកល្បង?*', 'mp4', 'tiktok'), 'វីដេអូ ខ្មែរ សាកល្បង.mp4')
+const cdHeader = buildUtf8ContentDisposition('វីដេអូ ខ្មែរ.mp4')
+assert.ok(cdHeader.includes('attachment; filename="'), 'must include ASCII fallback filename')
+assert.ok(cdHeader.includes("filename*=UTF-8''"), 'must include RFC 5987 UTF-8 filename')
+
+console.log('Passed Khmer word boundaries, supplied word timestamps and pauses, timing bounds, storage round trip, incompleteness, Khmer orthography, Telegram caption, and TikTok/Facebook URL security checks.')

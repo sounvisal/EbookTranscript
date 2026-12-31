@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import { NextResponse, after } from 'next/server'
 import { handleTelegramOperations, isTelegramOperator } from '@/lib/telegramOperations'
+import { extractSocialVideoUrl } from '@/lib/socialUrl'
 import {
   getBotCredentials,
   answerTelegramCallback,
@@ -26,6 +27,8 @@ import {
   handleTelegramWebCommand,
   handleTelegramAudioUpload,
   handleTelegramYouTubeLink,
+  handleTelegramSocialLinkDetected,
+  handleTelegramSocialLinkAction,
   registerTelegramBatchJob,
   finalizeTelegramBatchJob,
   sendTelegramDailyReport,
@@ -58,14 +61,14 @@ function isDuplicateTelegramUpdate(updateId: number): boolean {
   return false
 }
 
-function claimInFlightMessage(chatId: string | number, messageId: number): boolean {
+function claimInFlightMessage(chatId: string | number, messageId: number | string): boolean {
   const key = `${chatId}:${messageId}`
   if (inFlightMediaMessages.has(key)) return false
   inFlightMediaMessages.add(key)
   return true
 }
 
-function releaseInFlightMessage(chatId: string | number, messageId: number) {
+function releaseInFlightMessage(chatId: string | number, messageId: number | string) {
   const key = `${chatId}:${messageId}`
   inFlightMediaMessages.delete(key)
 }
@@ -277,6 +280,39 @@ export async function POST(req: Request) {
       } else if (rawAction.startsWith('hist:doc:')) {
         const id = rawData.slice('hist:doc:'.length).trim()
         if (id) await handleTelegramHistoryItemAction(incomingChatId, sender, id, 'doc')
+      }
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
+
+    if (rawAction.startsWith('dl:')) {
+      const parts = rawData.split(':')
+      const dlKind = parts[1]?.toLowerCase()
+      const shortId = parts[2]?.trim()
+      if ((dlKind === 'mp4' || dlKind === 'mp3' || dlKind === 'tr') && shortId) {
+        const dedupKey = `dl:${dlKind}:${shortId}`
+        if (!claimInFlightMessage(incomingChatId, dedupKey)) {
+          return NextResponse.json({ ok: true, already_processing: true })
+        }
+        const batchJobId = dlKind === 'tr' ? `dl_${shortId}_${update.update_id}` : undefined
+        if (batchJobId) await registerTelegramBatchJob(incomingChatId, batchJobId)
+        after(async () => {
+          try {
+            await handleTelegramSocialLinkAction({
+              chatId: incomingChatId,
+              sender,
+              shortId,
+              action: dlKind,
+              updateId: update.update_id,
+              batchJobId
+            })
+          } catch (err) {
+            console.error('[Telegram Social Link Action Background Error]', err)
+          } finally {
+            releaseInFlightMessage(incomingChatId, dedupKey)
+            if (batchJobId) await finalizeTelegramBatchJob(incomingChatId, batchJobId)
+          }
+        })
+        return NextResponse.json({ ok: true, action: rawAction })
       }
       return NextResponse.json({ ok: true, action: rawAction })
     }
@@ -557,6 +593,20 @@ export async function POST(req: Request) {
       }
     })
     return NextResponse.json({ ok: true, type: 'youtube_url' })
+  }
+
+  // Match TikTok & Facebook video URLs -> reply with instant 1-tap Video / Audio / Transcribe buttons
+  const socialMatch = extractSocialVideoUrl(text)
+  if (socialMatch) {
+    await clearTelegramPendingPrompt(incomingChatId)
+    await handleTelegramSocialLinkDetected({
+      chatId: incomingChatId,
+      url: socialMatch.url,
+      platform: socialMatch.platform,
+      replyToMessageId: msg?.message_id,
+      rawText: text
+    })
+    return NextResponse.json({ ok: true, type: `${socialMatch.platform}_url` })
   }
 
   // Match normalized commands & bottom reply keyboard buttons
