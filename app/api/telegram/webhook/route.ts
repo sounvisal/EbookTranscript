@@ -13,6 +13,7 @@ import {
   handleTelegramGlossaryRemoveByIndex,
   handleTelegramPromptStart,
   clearTelegramPendingPrompt,
+  peekTelegramPendingPrompt,
   consumeTelegramPendingPrompt,
   handleTelegramLinkCommand,
   handleTelegramUnlinkCommand,
@@ -29,6 +30,11 @@ import {
   handleTelegramYouTubeLink,
   handleTelegramSocialLinkDetected,
   handleTelegramSocialLinkAction,
+  handleTelegramAnnounceStart,
+  handleTelegramAnnouncePreview,
+  handleTelegramAnnounceExecute,
+  clearTelegramAnnounceDraft,
+  DEFAULT_LATEST_UPDATE_ANNOUNCEMENT,
   registerTelegramBatchJob,
   finalizeTelegramBatchJob,
   sendTelegramDailyReport,
@@ -280,6 +286,58 @@ export async function POST(req: Request) {
       } else if (rawAction.startsWith('hist:doc:')) {
         const id = rawData.slice('hist:doc:'.length).trim()
         if (id) await handleTelegramHistoryItemAction(incomingChatId, sender, id, 'doc')
+      }
+      return NextResponse.json({ ok: true, action: rawAction })
+    }
+
+    if (rawAction.startsWith('announce:')) {
+      if (!isAdmin) {
+        await sendTelegramResponse(incomingChatId, '🔒 <b>Admin Feature Restricted:</b> Broadcast announcements are reserved for administrators.')
+        return NextResponse.json({ ok: true, action: 'announce_denied' })
+      }
+      const cbMsgId = callback.message?.message_id
+      if (rawAction === 'announce:template') {
+        await clearTelegramPendingPrompt(incomingChatId)
+        await handleTelegramAnnouncePreview(incomingChatId, DEFAULT_LATEST_UPDATE_ANNOUNCEMENT)
+      } else if (rawAction === 'announce:edit') {
+        await handleTelegramAnnounceStart(incomingChatId)
+      } else if (rawAction.startsWith('announce:cancel:')) {
+        const draftId = rawData.slice('announce:cancel:'.length).trim()
+        await clearTelegramPendingPrompt(incomingChatId)
+        await clearTelegramAnnounceDraft(incomingChatId, draftId)
+        if (cbMsgId) {
+          await deleteTelegramMessage(incomingChatId, cbMsgId)
+        }
+        await sendTelegramResponse(incomingChatId, '✅ Announcement cancelled. Tap any button below anytime.', undefined, true)
+      } else if (rawAction.startsWith('announce:test:')) {
+        const draftId = rawData.slice('announce:test:'.length).trim()
+        await handleTelegramAnnounceExecute({
+          chatId: incomingChatId,
+          sender,
+          draftId,
+          mode: 'test'
+        })
+      } else if (rawAction.startsWith('announce:send:')) {
+        const draftId = rawData.slice('announce:send:'.length).trim()
+        const dedupKey = `announce:send:${draftId}`
+        if (!claimInFlightMessage(incomingChatId, dedupKey)) {
+          return NextResponse.json({ ok: true, already_processing: true })
+        }
+        after(async () => {
+          try {
+            await handleTelegramAnnounceExecute({
+              chatId: incomingChatId,
+              sender,
+              draftId,
+              mode: 'send',
+              messageId: cbMsgId
+            })
+          } catch (err) {
+            console.error('[Telegram Announce Broadcast Background Error]', err)
+          } finally {
+            releaseInFlightMessage(incomingChatId, dedupKey)
+          }
+        })
       }
       return NextResponse.json({ ok: true, action: rawAction })
     }
@@ -566,9 +624,13 @@ export async function POST(req: Request) {
   // Handle Standard Message (Text, Caption, or Persistent Bottom Reply Keyboard Button)
   const text = (msg?.text || msg?.caption || '').trim()
 
-  // Match YouTube URLs (e.g. https://youtu.be/..., https://www.youtube.com/watch?v=..., https://youtube.com/shorts/...)
+  // Match YouTube, TikTok & Facebook video URLs (skip when admin is composing an announcement draft)
   const ytMatch = text.match(/(https?:\/\/(?:www\.)?(?:youtube\.com|youtu\.be)\/[^\s]+)/i)
-  if (ytMatch) {
+  const socialMatch = !ytMatch ? extractSocialVideoUrl(text) : null
+  const isComposingAnnouncement =
+    Boolean(ytMatch || socialMatch) && (await peekTelegramPendingPrompt(incomingChatId)) === 'announce'
+
+  if (ytMatch && !isComposingAnnouncement) {
     const replyMsgId = msg?.message_id
     if (replyMsgId && !claimInFlightMessage(incomingChatId, replyMsgId)) {
       return NextResponse.json({ ok: true, already_processing: true })
@@ -596,8 +658,7 @@ export async function POST(req: Request) {
   }
 
   // Match TikTok & Facebook video URLs -> reply with instant 1-tap Video / Audio / Transcribe buttons
-  const socialMatch = extractSocialVideoUrl(text)
-  if (socialMatch) {
+  if (socialMatch && !isComposingAnnouncement) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramSocialLinkDetected({
       chatId: incomingChatId,
@@ -731,6 +792,25 @@ export async function POST(req: Request) {
       )
     }
   } else if (
+    text.includes('📢 Announce') ||
+    cleanCmd === 'announce' ||
+    cleanCmd === 'broadcast'
+  ) {
+    await clearTelegramPendingPrompt(incomingChatId)
+    if (isAdmin) {
+      const inlineDraft = text.includes('📢 Announce') ? '' : cmdArgs
+      if (inlineDraft) {
+        await handleTelegramAnnouncePreview(incomingChatId, inlineDraft)
+      } else {
+        await handleTelegramAnnounceStart(incomingChatId)
+      }
+    } else {
+      await sendTelegramResponse(
+        incomingChatId,
+        '🔒 <b>Admin Feature Restricted:</b> Broadcast announcements are reserved for administrators.'
+      )
+    }
+  } else if (
     text.includes('Run Daily Report') ||
     text === '🔄 Daily Report' ||
     cleanCmd === 'report' ||
@@ -775,6 +855,15 @@ export async function POST(req: Request) {
       await handleTelegramGlossaryCommand(incomingChatId, `add ${text}`, sender)
     } else if (pendingAction === 'glossary_fix') {
       await handleTelegramGlossaryCommand(incomingChatId, `fix ${text}`, sender)
+    } else if (pendingAction === 'announce') {
+      if (isAdmin) {
+        await handleTelegramAnnouncePreview(incomingChatId, text)
+      } else {
+        await sendTelegramResponse(
+          incomingChatId,
+          '🔒 <b>Admin Feature Restricted:</b> Broadcast announcements are reserved for administrators.'
+        )
+      }
     } else {
       // /start, /help or unrecognized text -> send welcome card with full bottom button keyboard
       await handleTelegramWelcome(incomingChatId)

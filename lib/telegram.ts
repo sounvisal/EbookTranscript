@@ -1022,7 +1022,7 @@ export const TELEGRAM_MAIN_KEYBOARD = {
     [{ text: '📖 Khmer Glossary' }, { text: '🔗 Link Web Account' }],
     [{ text: '📊 Live Stats' }, { text: '⚙️ Operations' }],
     [{ text: '🩺 Health' }, { text: '🔑 Keys' }, { text: '👥 Users' }],
-    [{ text: '🔄 Daily Report' }, { text: '🌐 Open Admin Web' }]
+    [{ text: '📢 Announce' }, { text: '🔄 Daily Report' }, { text: '🌐 Open Admin Web' }]
   ],
   resize_keyboard: true,
   is_persistent: false
@@ -1193,7 +1193,7 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
   return sendTelegramResponse(chatId, message, undefined, true)
 }
 
-export type TelegramPendingPromptAction = 'search' | 'glossary_add' | 'glossary_fix'
+export type TelegramPendingPromptAction = 'search' | 'glossary_add' | 'glossary_fix' | 'announce'
 
 const TELEGRAM_PROMPT_TTL_MS = 5 * 60 * 1000 // 5 minutes
 
@@ -1218,6 +1218,24 @@ export async function clearTelegramPendingPrompt(chatId: string | number): Promi
   } catch {}
 }
 
+export async function peekTelegramPendingPrompt(chatId: string | number): Promise<TelegramPendingPromptAction | null> {
+  const identifier = `tg_prompt:${chatId}`
+  try {
+    const existing = await prisma.verificationToken.findFirst({
+      where: { identifier, expires: { gt: new Date() } },
+      orderBy: { expires: 'desc' }
+    })
+    if (!existing) return null
+    const action = existing.token.split(':')[2]
+    if (action === 'search' || action === 'glossary_add' || action === 'glossary_fix' || action === 'announce') {
+      return action
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 export async function consumeTelegramPendingPrompt(chatId: string | number): Promise<TelegramPendingPromptAction | null> {
   const identifier = `tg_prompt:${chatId}`
   const now = new Date()
@@ -1230,7 +1248,7 @@ export async function consumeTelegramPendingPrompt(chatId: string | number): Pro
     await prisma.verificationToken.deleteMany({ where: { identifier } })
     const parts = existing.token.split(':')
     const action = parts[2]
-    if (action === 'search' || action === 'glossary_add' || action === 'glossary_fix') {
+    if (action === 'search' || action === 'glossary_add' || action === 'glossary_fix' || action === 'announce') {
       return action
     }
     return null
@@ -1973,6 +1991,7 @@ export async function handleTelegramWelcome(chatId: string | number): Promise<bo
       `• 🩺 <b>System Health:</b> Real-time Database, Gemini & Edge ping`,
       `• 🔑 <b>Key Fleet:</b> Gemini API key latency & quota status`,
       `• 👥 <b>Active Users:</b> Signups & top transcribers`,
+      `• 📢 <b>Announce:</b> Broadcast an update alert to all bot users (with preview &amp; confirm)`,
       `• 🔄 <b>Run Daily Report:</b> Trigger on-demand 5:30 PM digest`,
       `• 🌐 <b>Open Admin Web:</b> Web Management Portal`,
       '',
@@ -3684,6 +3703,371 @@ export async function handleTelegramSocialLinkAction(params: {
     )
     return false
   }
+}
+
+const TELEGRAM_ANNOUNCE_TTL_MS = 30 * 60 * 1000 // 30 minutes
+const TELEGRAM_ANNOUNCE_MAX_CHARS = 3500
+
+export const DEFAULT_LATEST_UPDATE_ANNOUNCEMENT = [
+  '🚀 NEW UPDATE — TikTok & Facebook Downloader + 1-Tap Transcribe!',
+  '',
+  'Paste any public TikTok or Facebook Reel / Video link directly in this chat to:',
+  '• 🎬 Download Video (MP4 — TikTok No Watermark & Facebook HD)',
+  '• 🎵 Extract Audio (MP3)',
+  '• 🎙️ 1-Tap AI Transcribe (Khmer & English)',
+  '',
+  '✨ Also new:',
+  '• Easy tap buttons below for Mode & Settings, My History, Search, Khmer Glossary & Link Web Account',
+  '• Web Downloader now live at https://ebook-transcript.vercel.app/download',
+  '',
+  '🇰🇭 អាប់ដេតថ្មី៖ ឥឡូវនេះអ្នកអាចផ្ញើ Link TikTok ឬ Facebook ផ្ទាល់ក្នុង Chat នេះ ដើម្បីទាញយកវីដេអូ (MP4 គ្មាន Watermark), សំឡេង (MP3) ឬបំប្លែងជាអក្សរ (Transcribe) ដោយគ្រាន់តែចុចប៊ូតុង ១ ដងប៉ុណ្ណោះ!'
+].join('\n')
+
+function isValidTelegramNumericChatId(raw: string): boolean {
+  return /^-?\d{5,20}$/.test(raw.trim())
+}
+
+/**
+ * Collects all unique Telegram recipient chat IDs that have interacted with the bot.
+ */
+export async function listAllTelegramRecipientChatIds(): Promise<string[]> {
+  const uniqueIds = new Set<string>()
+
+  const [telegramAccounts, legacyShadowUsers] = await Promise.all([
+    prisma.account.findMany({
+      where: { provider: 'telegram' },
+      select: { providerAccountId: true }
+    }),
+    prisma.user.findMany({
+      where: {
+        email: {
+          startsWith: 'tg_',
+          endsWith: '@telegram.signal.local'
+        }
+      },
+      select: { email: true }
+    })
+  ])
+
+  for (const acc of telegramAccounts) {
+    const id = (acc.providerAccountId || '').trim()
+    if (isValidTelegramNumericChatId(id)) uniqueIds.add(id)
+  }
+
+  for (const u of legacyShadowUsers) {
+    const match = (u.email || '').match(/^tg_(\d{5,20})@telegram\.signal\.local$/i)
+    if (match?.[1] && isValidTelegramNumericChatId(match[1])) {
+      uniqueIds.add(match[1])
+    }
+  }
+
+  const configuredAdmin = (process.env.TELEGRAM_CHAT_ID || '').trim()
+  if (isValidTelegramNumericChatId(configuredAdmin)) uniqueIds.add(configuredAdmin)
+  for (const adminId of (process.env.ADMIN_CHAT_IDS || '').split(',')) {
+    const trimmed = adminId.trim()
+    if (isValidTelegramNumericChatId(trimmed)) uniqueIds.add(trimmed)
+  }
+
+  return Array.from(uniqueIds)
+}
+
+async function storeTelegramAnnounceDraft(chatId: string | number, text: string): Promise<string> {
+  const draftId = randomBytes(4).toString('hex')
+  const identifier = `tg_announce:${chatId}`
+  const token = `${identifier}:${draftId}::${JSON.stringify({ text: text.slice(0, TELEGRAM_ANNOUNCE_MAX_CHARS) })}`
+  const expires = new Date(Date.now() + TELEGRAM_ANNOUNCE_TTL_MS)
+  const now = new Date()
+
+  await prisma.$transaction(async (tx) => {
+    await tx.verificationToken.deleteMany({
+      where: { identifier, expires: { lte: now } }
+    })
+    await tx.verificationToken.create({
+      data: { identifier, token, expires }
+    })
+  })
+  return draftId
+}
+
+async function readTelegramAnnounceDraft(
+  chatId: string | number,
+  draftId: string,
+  consume: boolean = false
+): Promise<string | null> {
+  if (!/^[a-f0-9]{6,16}$/i.test(draftId)) return null
+  const identifier = `tg_announce:${chatId}`
+  const prefix = `${identifier}:${draftId}::`
+
+  try {
+    const row = await prisma.verificationToken.findFirst({
+      where: {
+        identifier,
+        token: { startsWith: prefix },
+        expires: { gt: new Date() }
+      }
+    })
+    if (!row) return null
+
+    if (consume) {
+      const deleted = await prisma.verificationToken.deleteMany({
+        where: { identifier, token: row.token }
+      })
+      if (deleted.count === 0) return null
+    }
+
+    const parsed = JSON.parse(row.token.slice(prefix.length)) as { text?: unknown }
+    return typeof parsed?.text === 'string' && parsed.text.trim().length > 0 ? parsed.text.trim() : null
+  } catch {
+    return null
+  }
+}
+
+export async function clearTelegramAnnounceDraft(chatId: string | number, draftId?: string): Promise<void> {
+  const identifier = `tg_announce:${chatId}`
+  try {
+    if (draftId && /^[a-f0-9]{6,16}$/i.test(draftId)) {
+      await prisma.verificationToken.deleteMany({
+        where: { identifier, token: { startsWith: `${identifier}:${draftId}::` } }
+      })
+    } else {
+      await prisma.verificationToken.deleteMany({ where: { identifier } })
+    }
+  } catch {}
+}
+
+export function formatTelegramAnnouncementHtml(plainText: string): string {
+  const clean = plainText.trim().slice(0, TELEGRAM_ANNOUNCE_MAX_CHARS)
+  return `📢 <b>Announcement from Signal</b>\n\n${escapeHtml(clean)}`
+}
+
+export async function handleTelegramAnnounceStart(chatId: string | number): Promise<boolean> {
+  if (!isChatIdAdmin(chatId)) {
+    return sendTelegramResponse(chatId, '🔒 <b>Admin Feature Restricted:</b> Announcements are reserved for administrators.')
+  }
+
+  const recipients = await listAllTelegramRecipientChatIds().catch(() => [])
+  await setTelegramPendingPrompt(chatId, 'announce')
+
+  const message = [
+    `📢 <b>SEND ANNOUNCEMENT TO ALL BOT USERS</b>`,
+    '',
+    `👥 <b>Audience:</b> <code>${recipients.length}</code> Telegram ${recipients.length === 1 ? 'user' : 'users'}`,
+    '',
+    `Type or paste your announcement message below (Khmer, English &amp; emojis supported).`,
+    `You will get a <b>live preview + confirmation button</b> before anything is sent.`,
+    '',
+    `💡 <i>Or tap below to load the ready-made TikTok &amp; Facebook Update template:</i>`
+  ].join('\n')
+
+  return sendTelegramResponse(
+    chatId,
+    message,
+    [
+      [{ text: '✨ Load Latest Update Template', callback_data: 'announce:template' }],
+      [{ text: '❌ Cancel', callback_data: 'prompt:cancel' }]
+    ],
+    false
+  )
+}
+
+export async function handleTelegramAnnouncePreview(
+  chatId: string | number,
+  rawText: string
+): Promise<boolean> {
+  if (!isChatIdAdmin(chatId)) {
+    return sendTelegramResponse(chatId, '🔒 <b>Admin Feature Restricted:</b> Announcements are reserved for administrators.')
+  }
+
+  const cleanText = rawText.trim()
+  if (!cleanText) {
+    return handleTelegramAnnounceStart(chatId)
+  }
+
+  const truncated = cleanText.slice(0, TELEGRAM_ANNOUNCE_MAX_CHARS)
+  const [draftId, recipients] = await Promise.all([
+    storeTelegramAnnounceDraft(chatId, truncated),
+    listAllTelegramRecipientChatIds().catch(() => [])
+  ])
+
+  const previewHtml = formatTelegramAnnouncementHtml(truncated)
+  const message = [
+    `👁️ <b>ANNOUNCEMENT PREVIEW</b>`,
+    `👥 <b>Will be sent to:</b> <code>${recipients.length}</code> Telegram ${recipients.length === 1 ? 'user' : 'users'}`,
+    `━━━━━━━━━━━━━━━━━━━━━`,
+    previewHtml,
+    `━━━━━━━━━━━━━━━━━━━━━`,
+    `<i>Confirm below to broadcast, send a test to yourself first, or edit:</i>`
+  ].join('\n')
+
+  return sendTelegramResponse(
+    chatId,
+    message,
+    [
+      [{ text: `✅ Send to All (${recipients.length} Users)`, callback_data: `announce:send:${draftId}` }],
+      [{ text: '🧪 Test Send to Me Only', callback_data: `announce:test:${draftId}` }],
+      [
+        { text: '✏️ Edit Message', callback_data: 'announce:edit' },
+        { text: '❌ Cancel', callback_data: `announce:cancel:${draftId}` }
+      ]
+    ],
+    false
+  )
+}
+
+async function deliverAnnouncementToSingleChat(
+  token: string,
+  targetChatId: string,
+  formattedHtml: string
+): Promise<'delivered' | 'blocked' | 'failed'> {
+  const replyMarkup = isChatIdAdmin(targetChatId) ? TELEGRAM_MAIN_KEYBOARD : TELEGRAM_TEAM_KEYBOARD
+  const payload = JSON.stringify({
+    chat_id: targetChatId,
+    text: formattedHtml,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: replyMarkup
+  })
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(`${getTelegramApiBase()}/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(15_000)
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.ok) return 'delivered'
+
+      if (res.status === 403 || /blocked|deactivated|chat not found|kicked/i.test(String(data.description || ''))) {
+        return 'blocked'
+      }
+
+      if (res.status === 429 && attempt === 0) {
+        const retryAfter = Math.min(5, Math.max(1, Number(data?.parameters?.retry_after) || 2))
+        await new Promise((r) => setTimeout(r, retryAfter * 1000))
+        continue
+      }
+
+      console.warn(`[Telegram Announce] Failed for chat ${targetChatId} (${res.status}):`, data.description || res.statusText)
+      return 'failed'
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn(`[Telegram Announce] Network error for chat ${targetChatId}:`, err)
+        return 'failed'
+      }
+      await new Promise((r) => setTimeout(r, 800))
+    }
+  }
+  return 'failed'
+}
+
+export async function handleTelegramAnnounceExecute(params: {
+  chatId: string | number
+  sender?: TelegramSenderInfo
+  draftId: string
+  mode: 'send' | 'test'
+  messageId?: number
+}): Promise<boolean> {
+  if (!isChatIdAdmin(params.chatId)) {
+    return sendTelegramResponse(params.chatId, '🔒 <b>Admin Feature Restricted:</b> Announcements are reserved for administrators.')
+  }
+
+  const { token } = getBotCredentials()
+  if (!token) return false
+
+  // Consume token atomically on live broadcast so double-taps cannot double-send
+  const draftText = await readTelegramAnnounceDraft(params.chatId, params.draftId, params.mode === 'send')
+  if (!draftText) {
+    const expiredMsg = `⏱ <b>This announcement draft already sent or expired.</b> Tap <b>📢 Announce</b> to compose a new one.`
+    if (params.messageId) {
+      await editTelegramMessage(params.chatId, params.messageId, expiredMsg)
+    } else {
+      await sendTelegramResponse(params.chatId, expiredMsg)
+    }
+    return false
+  }
+
+  const formattedHtml = formatTelegramAnnouncementHtml(draftText)
+
+  if (params.mode === 'test') {
+    const outcome = await deliverAnnouncementToSingleChat(token, String(params.chatId), formattedHtml)
+    await sendTelegramResponse(
+      params.chatId,
+      outcome === 'delivered'
+        ? `🧪 <b>Test preview sent above!</b> If it looks good, tap <b>✅ Send to All</b> on the preview card.`
+        : `⚠️ <b>Test send failed.</b> Please check bot connectivity and try again.`,
+      undefined,
+      true
+    )
+    return outcome === 'delivered'
+  }
+
+  const recipients = await listAllTelegramRecipientChatIds()
+  if (params.messageId) {
+    await editTelegramMessage(
+      params.chatId,
+      params.messageId,
+      `⏳ <b>Broadcasting announcement to ${recipients.length} users...</b>\n<i>Please wait a few seconds.</i>`
+    )
+  }
+
+  let delivered = 0
+  let blocked = 0
+  let failed = 0
+
+  for (let i = 0; i < recipients.length; i += 1) {
+    const targetId = recipients[i]
+    const outcome = await deliverAnnouncementToSingleChat(token, targetId, formattedHtml)
+    if (outcome === 'delivered') delivered += 1
+    else if (outcome === 'blocked') blocked += 1
+    else failed += 1
+
+    // Gentle rate-limit pacing (~18 msgs/sec, well under Telegram's 30 msgs/sec global broadcast limit)
+    if (i < recipients.length - 1) {
+      await new Promise((r) => setTimeout(r, 55))
+    }
+  }
+
+  const adminUser = await getOrCreateTelegramUser(params.sender || { id: params.chatId }).catch(() => null)
+  await prisma.adminAuditLog
+    .create({
+      data: {
+        adminId: adminUser?.id || `telegram:${params.chatId}`,
+        adminEmail: adminUser?.email || `telegram:${params.chatId}`,
+        action: 'TELEGRAM_BROADCAST',
+        targetId: `recipients:${recipients.length}`,
+        metadata: JSON.stringify({
+          recipients: recipients.length,
+          delivered,
+          blocked,
+          failed,
+          preview: draftText.slice(0, 120)
+        })
+      }
+    })
+    .catch((err) => console.warn('[Telegram Announce] Failed to write audit log:', err))
+
+  const summary = [
+    `✅ <b>ANNOUNCEMENT BROADCAST COMPLETE</b>`,
+    '',
+    `👥 <b>Total Recipients:</b> <code>${recipients.length}</code>`,
+    `📨 <b>Delivered:</b> <code>${delivered}</code>`,
+    blocked > 0 ? `🚫 <b>Blocked / Inactive:</b> <code>${blocked}</code>` : '',
+    failed > 0 ? `⚠️ <b>Failed:</b> <code>${failed}</code>` : '',
+    '',
+    `✨ <i>Every active user's bottom button keyboard was also refreshed automatically.</i>`
+  ]
+    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .join('\n')
+
+  if (params.messageId) {
+    await editTelegramMessage(params.chatId, params.messageId, summary)
+  } else {
+    await sendTelegramResponse(params.chatId, summary, undefined, true)
+  }
+
+  return true
 }
 
 
