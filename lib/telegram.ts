@@ -1195,12 +1195,14 @@ export async function handleTelegramTranscribeHelp(chatId: string | number): Pro
 
 export type TelegramPendingPromptAction = 'search' | 'glossary_add' | 'glossary_fix' | 'announce'
 
-const TELEGRAM_PROMPT_TTL_MS = 5 * 60 * 1000 // 5 minutes
+const TELEGRAM_PROMPT_TTL_MS = 10 * 60 * 1000 // 10 minutes
+const TELEGRAM_ANNOUNCE_PROMPT_TTL_MS = 30 * 60 * 1000 // 30 minutes for composing announcements
 
 export async function setTelegramPendingPrompt(chatId: string | number, action: TelegramPendingPromptAction): Promise<void> {
   const identifier = `tg_prompt:${chatId}`
   const token = `${identifier}:${action}:${Date.now()}`
-  const expires = new Date(Date.now() + TELEGRAM_PROMPT_TTL_MS)
+  const ttlMs = action === 'announce' ? TELEGRAM_ANNOUNCE_PROMPT_TTL_MS : TELEGRAM_PROMPT_TTL_MS
+  const expires = new Date(Date.now() + ttlMs)
   try {
     await prisma.$transaction(async (tx) => {
       await tx.verificationToken.deleteMany({ where: { identifier } })
@@ -3709,18 +3711,32 @@ const TELEGRAM_ANNOUNCE_TTL_MS = 30 * 60 * 1000 // 30 minutes
 const TELEGRAM_ANNOUNCE_MAX_CHARS = 3500
 
 export const DEFAULT_LATEST_UPDATE_ANNOUNCEMENT = [
-  '🚀 NEW UPDATE — TikTok & Facebook Downloader + 1-Tap Transcribe!',
+  '🚀 NEW UPDATE — TikTok & Facebook Downloader + Smarter Khmer AI!',
   '',
+  '🎬 TikTok & Facebook 1-Tap Toolkit (NEW):',
   'Paste any public TikTok or Facebook Reel / Video link directly in this chat to:',
   '• 🎬 Download Video (MP4 — TikTok No Watermark & Facebook HD)',
   '• 🎵 Extract Audio (MP3)',
   '• 🎙️ 1-Tap AI Transcribe (Khmer & English)',
+  '🌐 Also live on Web: https://ebook-transcript.vercel.app/download',
   '',
-  '✨ Also new:',
-  '• Easy tap buttons below for Mode & Settings, My History, Search, Khmer Glossary & Link Web Account',
-  '• Web Downloader now live at https://ebook-transcript.vercel.app/download',
+  '✨ Recent Upgrades via Bottom Buttons:',
+  '• 🎯 Mode & Settings — Khmer Accurate / Fast Mode, Voice Clarity Filter, Speaker Labels & Auto-Translate',
+  '• 📖 Khmer Glossary — Save custom names & auto-fix word rules',
+  '• 📜 My History & 🔎 Search — Browse, search & re-download past transcripts',
+  '• 📊 My Usage & 🔗 Link Web Account — Track quota & sync to Web History',
   '',
-  '🇰🇭 អាប់ដេតថ្មី៖ ឥឡូវនេះអ្នកអាចផ្ញើ Link TikTok ឬ Facebook ផ្ទាល់ក្នុង Chat នេះ ដើម្បីទាញយកវីដេអូ (MP4 គ្មាន Watermark), សំឡេង (MP3) ឬបំប្លែងជាអក្សរ (Transcribe) ដោយគ្រាន់តែចុចប៊ូតុង ១ ដងប៉ុណ្ណោះ!'
+  '📝 Note on Khmer Transcription:',
+  'Khmer speech-to-text may still occasionally have a few misheard or slightly misspelled words (especially with background music or fast speech). Please review important transcripts briefly, and save repeated fixes in 📖 Khmer Glossary so the bot corrects them automatically next time!',
+  '',
+  '━━━━━━━━━━━━━━━━━━━━━',
+  '',
+  '🇰🇭 អាប់ដេតថ្មី៖ ទាញយកវីដេអូ TikTok / Facebook និងកែលម្អភាសាខ្មែរ!',
+  '• 🎬 ផ្ញើ Link TikTok ឬ Facebook ផ្ទាល់ក្នុង Chat នេះ ដើម្បីទាញយកវីដេអូ (MP4 គ្មាន Watermark), សំឡេង (MP3) ឬបំប្លែងជាអក្សរ (Transcribe) ដោយចុចប៊ូតុងតែ ១ ដង។',
+  '• ✨ មុខងារថ្មីៗទាំងអស់មាននៅលើប៊ូតុងខាងក្រោមស្រាប់៖ Mode & Settings, Khmer Glossary, My History, Search, My Usage និង Link Web Account។',
+  '',
+  '📝 ចំណាំសម្រាប់ការបំប្លែងសំឡេងភាសាខ្មែរ៖',
+  'ការបំប្លែងសំឡេងជាអក្សរខ្មែរអាចនៅមានពាក្យខុស ឬស្តាប់ច្រឡំខ្លះៗម្តងម្កាល (ជាពិសេសពេលមានភ្លេងរំខាន ឬនិយាយលឿន)។ សូមពិនិត្យផ្ទៀងផ្ទាត់ពាក្យសំខាន់ៗឡើងវិញ ហើយអ្នកអាចបន្ថែមពាក្យដែលតែងខុសចូលក្នុងប៊ូតុង 📖 Khmer Glossary ដើម្បីឱ្យប្រព័ន្ធជួយកែស្វ័យប្រវត្តិនៅលើកក្រោយ!'
 ].join('\n')
 
 function isValidTelegramNumericChatId(raw: string): boolean {

@@ -13,7 +13,6 @@ import {
   handleTelegramGlossaryRemoveByIndex,
   handleTelegramPromptStart,
   clearTelegramPendingPrompt,
-  peekTelegramPendingPrompt,
   consumeTelegramPendingPrompt,
   handleTelegramLinkCommand,
   handleTelegramUnlinkCommand,
@@ -627,13 +626,64 @@ export async function POST(req: Request) {
   // Handle Standard Message (Text, Caption, or Persistent Bottom Reply Keyboard Button)
   const text = (msg?.text || msg?.caption || '').trim()
 
-  // Match YouTube, TikTok & Facebook video URLs (skip when admin is composing an announcement draft)
+  const exactKeyboardButtons = new Set([
+    '🎙️ Audio Transcribe',
+    '🎯 Mode & Settings',
+    '📜 My History',
+    '🔎 Search',
+    '📖 Khmer Glossary',
+    '📊 My Usage',
+    '🔗 Link Web Account',
+    '🌐 Open Web App',
+    '🌐 Open Admin Web',
+    '📊 Live Stats',
+    '⚙️ Operations',
+    '🩺 Health',
+    '🩺 System Health',
+    '🔑 Keys',
+    '🔑 Key Fleet',
+    '👥 Users',
+    '👥 Active Users',
+    '📢 Announce',
+    '🔄 Daily Report',
+    '🔄 Run Daily Report'
+  ])
+
+  // Priority 1: If user is replying to an active button prompt (Announce / Search / Add Word / Add Auto-Fix)
+  // and didn't send a slash command or tap another keyboard button, consume the prompt immediately
+  // so words like "Khmer Glossary" or URLs inside an announcement never hijack the compose flow.
+  if (text && !text.startsWith('/') && !exactKeyboardButtons.has(text)) {
+    const pendingAction = await consumeTelegramPendingPrompt(incomingChatId)
+    if (pendingAction === 'announce') {
+      if (isAdmin) {
+        await handleTelegramAnnouncePreview(incomingChatId, text)
+      } else {
+        await sendTelegramResponse(
+          incomingChatId,
+          '🔒 <b>Admin Feature Restricted:</b> Broadcast announcements are reserved for administrators.'
+        )
+      }
+      return NextResponse.json({ ok: true, type: 'announce_draft' })
+    }
+    if (pendingAction === 'search') {
+      await handleTelegramSearchCommand(incomingChatId, sender, text)
+      return NextResponse.json({ ok: true, type: 'search_prompt' })
+    }
+    if (pendingAction === 'glossary_add') {
+      await handleTelegramGlossaryCommand(incomingChatId, `add ${text}`, sender)
+      return NextResponse.json({ ok: true, type: 'glossary_add_prompt' })
+    }
+    if (pendingAction === 'glossary_fix') {
+      await handleTelegramGlossaryCommand(incomingChatId, `fix ${text}`, sender)
+      return NextResponse.json({ ok: true, type: 'glossary_fix_prompt' })
+    }
+  }
+
+  // Match YouTube, TikTok & Facebook video URLs
   const ytMatch = text.match(/(https?:\/\/(?:www\.)?(?:youtube\.com|youtu\.be)\/[^\s]+)/i)
   const socialMatch = !ytMatch ? extractSocialVideoUrl(text) : null
-  const isComposingAnnouncement =
-    Boolean(ytMatch || socialMatch) && (await peekTelegramPendingPrompt(incomingChatId)) === 'announce'
 
-  if (ytMatch && !isComposingAnnouncement) {
+  if (ytMatch) {
     const replyMsgId = msg?.message_id
     if (replyMsgId && !claimInFlightMessage(incomingChatId, replyMsgId)) {
       return NextResponse.json({ ok: true, already_processing: true })
@@ -661,7 +711,7 @@ export async function POST(req: Request) {
   }
 
   // Match TikTok & Facebook video URLs -> reply with instant 1-tap Video / Audio / Transcribe buttons
-  if (socialMatch && !isComposingAnnouncement) {
+  if (socialMatch) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramSocialLinkDetected({
       chatId: incomingChatId,
@@ -673,30 +723,33 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, type: `${socialMatch.platform}_url` })
   }
 
-  // Match normalized commands & bottom reply keyboard buttons
+  // Match normalized slash commands & exact bottom reply keyboard buttons
   const firstToken = text.split(/\s+/)[0] || ''
-  const cleanCmd = firstToken.toLowerCase().replace(/^\//, '').split('@')[0].trim()
+  const isSlashCommand = text.startsWith('/')
+  const cleanCmd = isSlashCommand || (!text.includes('\n') && text.split(/\s+/).length <= 3)
+    ? firstToken.toLowerCase().replace(/^\//, '').split('@')[0].trim()
+    : ''
   const cmdArgs = text.slice(firstToken.length).trim()
 
   if (
     cleanCmd === 'mode' ||
     cleanCmd === 'accuracy' ||
-    text.includes('Mode & Settings')
+    text === '🎯 Mode & Settings'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
-    await handleTelegramModeCommand(incomingChatId, text.includes('Mode & Settings') ? '' : cmdArgs, undefined, sender)
+    await handleTelegramModeCommand(incomingChatId, text === '🎯 Mode & Settings' ? '' : cmdArgs, undefined, sender)
   } else if (
     cleanCmd === 'glossary' ||
     cleanCmd === 'vocab' ||
     cleanCmd === 'dict' ||
-    text.includes('Khmer Glossary')
+    text === '📖 Khmer Glossary'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
-    await handleTelegramGlossaryCommand(incomingChatId, text.includes('Khmer Glossary') ? '' : cmdArgs, sender)
+    await handleTelegramGlossaryCommand(incomingChatId, text === '📖 Khmer Glossary' ? '' : cmdArgs, sender)
   } else if (
     cleanCmd === 'link' ||
     cleanCmd === 'connect' ||
-    text.includes('Link Web Account')
+    text === '🔗 Link Web Account'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramLinkCommand(incomingChatId, sender, false)
@@ -706,7 +759,7 @@ export async function POST(req: Request) {
   } else if (
     cleanCmd === 'history' ||
     cleanCmd === 'recent' ||
-    text.includes('My History')
+    text === '📜 My History'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramHistoryCommand(incomingChatId, sender, 0)
@@ -721,12 +774,12 @@ export async function POST(req: Request) {
     cleanCmd === 'myusage' ||
     cleanCmd === 'quota' ||
     cleanCmd === 'usage' ||
-    text.includes('My Usage')
+    text === '📊 My Usage'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramMyUsageCommand(incomingChatId, sender)
   } else if (
-    text.includes('Audio Transcribe') ||
+    text === '🎙️ Audio Transcribe' ||
     cleanCmd === 'transcribe' ||
     cleanCmd === 'audio' ||
     cleanCmd === 'voice'
@@ -734,7 +787,7 @@ export async function POST(req: Request) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramTranscribeHelp(incomingChatId)
   } else if (
-    text.includes('Live Stats') ||
+    text === '📊 Live Stats' ||
     cleanCmd === 'stats' ||
     cleanCmd === 'status'
   ) {
@@ -748,7 +801,7 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('System Health') ||
+    text === '🩺 System Health' ||
     text === '🩺 Health' ||
     cleanCmd === 'health' ||
     cleanCmd === 'ping'
@@ -763,7 +816,7 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('Key Fleet') ||
+    text === '🔑 Key Fleet' ||
     text === '🔑 Keys' ||
     cleanCmd === 'keys' ||
     cleanCmd === 'fleet' ||
@@ -779,7 +832,7 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('Active Users') ||
+    text === '👥 Active Users' ||
     text === '👥 Users' ||
     cleanCmd === 'users' ||
     cleanCmd === 'user' ||
@@ -795,13 +848,13 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('📢 Announce') ||
+    text === '📢 Announce' ||
     cleanCmd === 'announce' ||
     cleanCmd === 'broadcast'
   ) {
     await clearTelegramPendingPrompt(incomingChatId)
     if (isAdmin) {
-      const inlineDraft = text.includes('📢 Announce') ? '' : cmdArgs
+      const inlineDraft = text === '📢 Announce' ? '' : cmdArgs
       if (inlineDraft) {
         await handleTelegramAnnouncePreview(incomingChatId, inlineDraft)
       } else {
@@ -814,7 +867,7 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('Run Daily Report') ||
+    text === '🔄 Run Daily Report' ||
     text === '🔄 Daily Report' ||
     cleanCmd === 'report' ||
     cleanCmd === 'digest' ||
@@ -837,8 +890,8 @@ export async function POST(req: Request) {
       )
     }
   } else if (
-    text.includes('Open Admin Web') ||
-    text.includes('Open Web App') ||
+    text === '🌐 Open Admin Web' ||
+    text === '🌐 Open Web App' ||
     cleanCmd === 'web' ||
     cleanCmd === 'admin' ||
     cleanCmd === 'dashboard' ||
@@ -847,30 +900,9 @@ export async function POST(req: Request) {
     await clearTelegramPendingPrompt(incomingChatId)
     await handleTelegramWebCommand(incomingChatId)
   } else {
-    // Check if user is replying to an active button prompt (Search / Add Word / Add Auto-Fix)
-    const pendingAction = text && !text.startsWith('/')
-      ? await consumeTelegramPendingPrompt(incomingChatId)
-      : null
-
-    if (pendingAction === 'search') {
-      await handleTelegramSearchCommand(incomingChatId, sender, text)
-    } else if (pendingAction === 'glossary_add') {
-      await handleTelegramGlossaryCommand(incomingChatId, `add ${text}`, sender)
-    } else if (pendingAction === 'glossary_fix') {
-      await handleTelegramGlossaryCommand(incomingChatId, `fix ${text}`, sender)
-    } else if (pendingAction === 'announce') {
-      if (isAdmin) {
-        await handleTelegramAnnouncePreview(incomingChatId, text)
-      } else {
-        await sendTelegramResponse(
-          incomingChatId,
-          '🔒 <b>Admin Feature Restricted:</b> Broadcast announcements are reserved for administrators.'
-        )
-      }
-    } else {
-      // /start, /help or unrecognized text -> send welcome card with full bottom button keyboard
-      await handleTelegramWelcome(incomingChatId)
-    }
+    // /start, /help or unrecognized text -> send welcome card with full bottom button keyboard
+    await clearTelegramPendingPrompt(incomingChatId)
+    await handleTelegramWelcome(incomingChatId)
   }
 
   return NextResponse.json({ ok: true })
